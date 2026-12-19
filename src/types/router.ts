@@ -1,8 +1,6 @@
 export type AppView =
   | 'devices'
-  | 'speed'
   | 'schedules'
-  | 'usage'
   | 'router-web'
   | 'api';
 

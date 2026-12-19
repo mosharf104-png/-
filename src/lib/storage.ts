@@ -5,7 +5,6 @@ const CREDS_KEY = 'we_dn8245v_credentials_v1';
 const ALIASES_KEY = 'we_dn8245v_aliases_v1';
 const SCHEDULES_KEY = 'we_dn8245v_schedules_v1';
 const BLOCKED_KEY = 'we_dn8245v_blocked_macs_v1';
-const SPEED_NOTES_KEY = 'we_dn8245v_speed_notes_v1';
 
 export const DEFAULT_CREDENTIALS: RouterCredentials = {
   host: '192.168.1.1',
@@ -82,16 +81,4 @@ export function loadBlockedMacs(): string[] | null {
 
 export function saveBlockedMacs(macs: string[]): void {
   safeWrite(BLOCKED_KEY, macs);
-}
-
-export interface SpeedPlanMap {
-  [mac: string]: { downloadMbps: number; uploadMbps: number };
-}
-
-export function loadSpeedPlans(): SpeedPlanMap {
-  return safeRead<SpeedPlanMap>(SPEED_NOTES_KEY, {});
-}
-
-export function saveSpeedPlans(plans: SpeedPlanMap): void {
-  safeWrite(SPEED_NOTES_KEY, plans);
 }

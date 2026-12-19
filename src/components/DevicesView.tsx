@@ -22,11 +22,11 @@ interface DevicesViewProps {
   devices: ConnectedDevice[];
   mode: ConnectionMode;
   refreshing: boolean;
+  diagnosticText?: string | null;
   onRefresh: () => void;
   onToggleBlock: (mac: string) => void;
   onRenameDevice: (mac: string, newAlias: string) => void;
   onJumpToSchedule: (mac: string) => void;
-  onJumpToSpeed: () => void;
 }
 
 type DeviceFilter = 'all' | 'online' | 'blocked';
@@ -53,11 +53,11 @@ export function DevicesView({
   devices,
   mode,
   refreshing,
+  diagnosticText,
   onRefresh,
   onToggleBlock,
   onRenameDevice,
   onJumpToSchedule,
-  onJumpToSpeed,
 }: DevicesViewProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<DeviceFilter>('all');
@@ -98,23 +98,23 @@ export function DevicesView({
 
   return (
     <div className="space-y-5">
-      {/* Compact Stats Row */}
+      {/* Compact Stats Row — equal height & baseline */}
       <div className="grid grid-cols-3 gap-3 sm:gap-4">
-        <div className="bg-white border border-slate-200 rounded-2xl p-4">
-          <div className="text-xs text-slate-500 mb-1">إجمالي الأجهزة</div>
-          <div className="text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between">
+          <div className="text-xs text-slate-500 whitespace-nowrap">الإجمالي</div>
+          <div className="text-2xl font-bold text-slate-900 tabular-nums mt-1">
             {counts.all}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-2xl p-4">
-          <div className="text-xs text-slate-500 mb-1">متصل الآن</div>
-          <div className="text-2xl font-bold text-emerald-700 tabular-nums">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between">
+          <div className="text-xs text-slate-500 whitespace-nowrap">متصل الآن</div>
+          <div className="text-2xl font-bold text-emerald-700 tabular-nums mt-1">
             {counts.online}
           </div>
         </div>
-        <div className="bg-white border border-slate-200 rounded-2xl p-4">
-          <div className="text-xs text-slate-500 mb-1">محظور</div>
-          <div className="text-2xl font-bold text-rose-700 tabular-nums">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between">
+          <div className="text-xs text-slate-500 whitespace-nowrap">محظور</div>
+          <div className="text-2xl font-bold text-rose-700 tabular-nums mt-1">
             {counts.blocked}
           </div>
         </div>
@@ -178,7 +178,7 @@ export function DevicesView({
           <span className="text-xs text-slate-500">
             {mode === 'preview'
               ? 'بيانات معاينة تجريبية · الحظر يُسجَّل كأمر مرجعي لـ wlanmacfilter'
-              : 'مقروء مباشرة من getuserdevinfo.asp'}
+              : 'مقروء مباشرة من الراوتر'}
           </span>
         </div>
       </div>
@@ -186,13 +186,20 @@ export function DevicesView({
       {/* Devices List */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
         {filteredDevices.length === 0 ? (
-          <div className="p-10 text-center">
-            <p className="text-sm font-semibold text-slate-800 mb-1">
-              لا توجد أجهزة مطابقة
+          <div className="p-8 text-center space-y-3">
+            <p className="text-sm font-semibold text-slate-800">
+              {devices.length === 0 ? 'لم تُقرأ أجهزة من الراوتر بعد' : 'لا توجد أجهزة مطابقة'}
             </p>
             <p className="text-xs text-slate-500">
-              جرّب تغيير كلمة البحث أو التبديل إلى تبويب «الكل».
+              {devices.length === 0
+                ? 'اضغط «تحديث القائمة» أو راجع تفاصيل رد الراوتر بالأسفل.'
+                : 'جرّب تغيير كلمة البحث أو التبديل إلى تبويب «الكل».'}
             </p>
+            {devices.length === 0 && diagnosticText && (
+              <pre className="mt-3 p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-700 dir-ltr text-left overflow-x-auto whitespace-pre-wrap break-all">
+                {diagnosticText}
+              </pre>
+            )}
           </div>
         ) : (
           <ul className="divide-y divide-slate-100">
@@ -349,7 +356,7 @@ export function DevicesView({
                   </div>
 
                   {isExpanded && (
-                    <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-600">
+                    <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-slate-600">
                       <div>
                         <span className="text-slate-400 block mb-0.5">
                           اسم المضيف بالراوتر
@@ -365,18 +372,6 @@ export function DevicesView({
                         <span className="text-slate-800">
                           {device.signalLabel || device.leaseOrUptime}
                         </span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-0.5">
-                          تحديد السرعة والاستهلاك
-                        </span>
-                        <button
-                          type="button"
-                          onClick={onJumpToSpeed}
-                          className="text-[#5B2D90] font-semibold hover:underline"
-                        >
-                          عرض البدائل المتاحة في DN8245V-56
-                        </button>
                       </div>
                     </div>
                   )}

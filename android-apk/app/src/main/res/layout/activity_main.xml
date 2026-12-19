@@ -3,15 +3,24 @@
     android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/canvas"
+    android:background="@color/surface"
     android:layoutDirection="rtl">
 
-    <!-- PRIMARY: Our Arabic React App UI bundled inside assets/web/ -->
-    <WebView
-        android:id="@+id/appWebView"
+    <!-- PRIMARY: Wrapped in LinearLayout so system bar padding ALWAYS pushes WebView cleanly -->
+    <LinearLayout
+        android:id="@+id/appContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="@color/canvas" />
+        android:orientation="vertical"
+        android:background="@color/surface">
+
+        <WebView
+            android:id="@+id/appWebView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="@color/canvas" />
+    </LinearLayout>
 
     <!-- OPTIONAL FALLBACK: Native Router Web Page Overlay -->
     <LinearLayout

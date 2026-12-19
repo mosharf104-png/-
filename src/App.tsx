@@ -1,9 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
-  BarChart3,
   CalendarClock,
   Code2,
-  Gauge,
   Globe,
   LogOut,
   Smartphone,
@@ -23,13 +21,10 @@ import {
   loadCredentials,
   loadDeviceAliases,
   loadSchedules,
-  loadSpeedPlans,
   saveBlockedMacs,
   saveCredentials,
   saveDeviceAliases,
   saveSchedules,
-  saveSpeedPlans,
-  SpeedPlanMap,
 } from './lib/storage';
 import {
   attemptRouterLogin,
@@ -44,9 +39,7 @@ import {
 import routerIconUrl from './assets/images/we_router_icon.png';
 import { LoginScreen } from './components/LoginScreen';
 import { DevicesView } from './components/DevicesView';
-import { SpeedControlView } from './components/SpeedControlView';
 import { ScheduleView } from './components/ScheduleView';
-import { UsageView } from './components/UsageView';
 import { RouterWebView } from './components/RouterWebView';
 import { ApiGuideView } from './components/ApiGuideView';
 
@@ -58,17 +51,13 @@ const NAV_ITEMS: {
 }[] = [
   { id: 'devices', label: 'الأجهزة المتصلة', shortLabel: 'الأجهزة', icon: Smartphone },
   { id: 'schedules', label: 'الجدول الزمني', shortLabel: 'الجدول', icon: CalendarClock },
-  { id: 'speed', label: 'تحديد السرعة', shortLabel: 'السرعة', icon: Gauge },
-  { id: 'usage', label: 'استهلاك البيانات', shortLabel: 'الاستهلاك', icon: BarChart3 },
   { id: 'router-web', label: 'صفحة الراوتر', shortLabel: 'الراوتر', icon: Globe },
   { id: 'api', label: 'مسارات الـ API', shortLabel: 'API', icon: Code2 },
 ];
 
 const VIEW_TITLES: Record<AppView, string> = {
   devices: 'الأجهزة المتصلة',
-  speed: 'تحديد السرعة لكل جهاز',
   schedules: 'الجدول الزمني للإنترنت',
-  usage: 'استهلاك البيانات',
   'router-web': 'صفحة الراوتر الأصلية',
   api: 'مسارات الـ API وتقرير الدعم',
 };
@@ -111,9 +100,7 @@ export default function App() {
   const [schedules, setSchedules] = useState<AccessSchedule[]>(() =>
     loadSchedules()
   );
-  const [speedPlans, setSpeedPlans] = useState<SpeedPlanMap>(() =>
-    loadSpeedPlans()
-  );
+  const [diagnosticText, setDiagnosticText] = useState<string | null>(null);
   const [commandLog, setCommandLog] = useState<CommandLogEntry[]>([]);
 
   useEffect(() => {
@@ -137,12 +124,36 @@ export default function App() {
     const res = await fetchLiveDevices(proxyUrl);
     if (res && res.devices.length > 0) {
       setRawDevices(res.devices);
+      setDiagnosticText(null);
       return res.devices.length;
     }
     if (res) {
+      const diagOut = [
+        res.diag,
+        res.sampleSnippet ? `--- sample ---\n${res.sampleSnippet}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      setDiagnosticText(diagOut || null);
+      if (diagOut) {
+        pushLog({
+          id: `diag-${Date.now()}`,
+          timestamp: new Date().toLocaleTimeString('ar-EG', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+          action: 'فحص مسارات قراءة الأجهزة',
+          method: 'GET',
+          url: `http://${credentials.host}/html/bbsp/...`,
+          body: diagOut,
+          statusNote: 'لم تُطابق البيانات صيغة الأجهزة المعروفة — راجع المخرجات.',
+        });
+      }
       setRawDevices([]);
       return 0;
     }
+    setDiagnosticText(null);
     return null;
   };
 
@@ -189,6 +200,7 @@ export default function App() {
     setCredentials(normalized);
     saveCredentials(normalized);
     setLoginError(null);
+    setDiagnosticText(null);
     setRawDevices(PREVIEW_DEVICES);
     setMode('preview');
     setActiveView('devices');
@@ -223,6 +235,7 @@ export default function App() {
   const handleLogout = () => {
     setMode('disconnected');
     setLoginError(null);
+    setDiagnosticText(null);
   };
 
   const handleRefreshDevices = async () => {
@@ -230,8 +243,10 @@ export default function App() {
     await new Promise((r) => window.setTimeout(r, 40));
     if (mode === 'live') {
       const count = await loadLiveDevicesList(credentials.proxyUrl);
-      if (count !== null) {
+      if (count !== null && count > 0) {
         setToast(`تم تحديث القائمة من الراوتر (${count} جهاز).`);
+      } else if (count === 0) {
+        setToast('تم الاتصال بالراوتر، لكن لم تُقرأ أجهزة. راجع التفاصيل أسفل القائمة.');
       } else {
         setToast('تعذّر تحديث القائمة من الراوتر. تأكد من الاتصال بالواي فاي.');
       }
@@ -322,15 +337,6 @@ export default function App() {
     setSchedules(next);
     saveSchedules(next);
     setToast('تم حذف الجدول الزمني.');
-  };
-
-  const handleSaveSpeedPlan = (mac: string, down: number, up: number) => {
-    const next: SpeedPlanMap = {
-      ...speedPlans,
-      [mac]: { downloadMbps: down, uploadMbps: up },
-    };
-    setSpeedPlans(next);
-    saveSpeedPlans(next);
   };
 
   const handleOpenRouterShortcut = (path: string) => {
@@ -473,20 +479,11 @@ export default function App() {
               devices={devices}
               mode={mode}
               refreshing={refreshing}
+              diagnosticText={diagnosticText}
               onRefresh={handleRefreshDevices}
               onToggleBlock={handleToggleBlock}
               onRenameDevice={handleRenameDevice}
               onJumpToSchedule={handleJumpToSchedule}
-              onJumpToSpeed={() => setActiveView('speed')}
-            />
-          )}
-
-          {activeView === 'speed' && (
-            <SpeedControlView
-              devices={devices}
-              speedPlans={speedPlans}
-              onSaveSpeedPlan={handleSaveSpeedPlan}
-              onOpenRouterShortcut={handleOpenRouterShortcut}
             />
           )}
 
@@ -503,10 +500,6 @@ export default function App() {
             />
           )}
 
-          {activeView === 'usage' && (
-            <UsageView onOpenRouterShortcut={handleOpenRouterShortcut} />
-          )}
-
           {activeView === 'router-web' && (
             <RouterWebView
               credentials={credentials}
@@ -521,7 +514,7 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar */}
       <nav
         aria-label="تنقل الموبايل"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6 items-center px-1 pt-1 pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 items-center px-1 pt-1 pb-safe"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;

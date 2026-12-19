@@ -254,7 +254,11 @@ export async function attemptRouterLogin(
 
 export async function fetchLiveDevices(
   proxyUrl: string
-): Promise<{ devices: ConnectedDevice[]; rawDebug?: string } | null> {
+): Promise<{
+  devices: ConnectedDevice[];
+  diag?: string;
+  sampleSnippet?: string;
+} | null> {
   // 1) Native Android APK path
   if (hasNativeAndroidBridge() && window.AndroidRouter) {
     try {
@@ -263,11 +267,16 @@ export async function fetchLiveDevices(
         ok?: boolean;
         devicesRaw?: string;
         macFilterRaw?: string;
+        diag?: string;
       };
-      if (!data.ok || !data.devicesRaw) return null;
+      if (!data.devicesRaw && !data.diag) return null;
       const blockedSet = parseHuaweiBlockedMacs(data.macFilterRaw || '');
-      const parsed = parseHuaweiUserDevInfo(data.devicesRaw, blockedSet);
-      return { devices: parsed, rawDebug: data.devicesRaw.slice(0, 600) };
+      const parsed = parseHuaweiUserDevInfo(data.devicesRaw || '', blockedSet);
+      return {
+        devices: parsed,
+        diag: data.diag,
+        sampleSnippet: (data.devicesRaw || '').replace(/\s+/g, ' ').slice(0, 700),
+      };
     } catch {
       return null;
     }
@@ -358,7 +367,9 @@ function pickBestHostname(args: string[], mac: string, ip: string): string {
 }
 
 /**
- * Robust parser for Huawei DN8245V-56 / EchoLife `getuserdevinfo.asp` output.
+ * Robust parser for Huawei DN8245V-56 / EchoLife device endpoints.
+ * Handles USERDevice(...), USERDeviceNew(...), DhcpInfo(...), LanUserDevInfo(...),
+ * and JSON/object-literal fallback rows containing IPv4 + MAC pairs.
  */
 export function parseHuaweiUserDevInfo(
   raw: string,
@@ -366,23 +377,18 @@ export function parseHuaweiUserDevInfo(
 ): ConnectedDevice[] {
   const seen = new Set<string>();
   const devices: ConnectedDevice[] = [];
-  const tupleRegex = /new\s+USERDevice(?:Info)?\(([\s\S]*?)\)/g;
-  let match: RegExpExecArray | null;
 
-  while ((match = tupleRegex.exec(raw)) !== null) {
-    const args = match[1]
-      .split(',')
-      .map((s) => unescapeJsString(s.trim().replace(/^["']|["']$/g, '')));
-    const ip = args.find((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a)) || '0.0.0.0';
-    const rawMac = args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a));
-    if (!rawMac) continue;
-    const mac = rawMac.toUpperCase().replace(/-/g, ':');
-    if (seen.has(mac)) continue;
+  const pushDevice = (
+    macRaw: string,
+    ip: string,
+    hostname: string,
+    isOnline: boolean,
+    portInfo: string
+  ) => {
+    const mac = macRaw.toUpperCase().replace(/-/g, ':');
+    if (seen.has(mac) || mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') return;
     seen.add(mac);
 
-    const hostname = pickBestHostname(args, mac, ip);
-    const isOnline = args.some((a) => a.toLowerCase() === 'online');
-    const portInfo = args.find((a) => /ssid|wlan|lan|eth|wifi|5g/i.test(a)) || '';
     const connectionType = /5g|ssid5|ssid2|wlan2/i.test(portInfo)
       ? 'wifi-5g'
       : /^(lan|eth)/i.test(portInfo) || /ethernet/i.test(portInfo)
@@ -423,6 +429,47 @@ export function parseHuaweiUserDevInfo(
           ? 'Wi-Fi 5GHz'
           : 'Wi-Fi 2.4GHz',
     });
+  };
+
+  // Pass 1: Huawei constructor tuples
+  const tupleRegex =
+    /new\s+(?:USERDevice|USERDeviceInfo|USERDeviceNew|stLanUserDevInfo|DhcpInfo|DHCPStaticInfo)\(([\s\S]*?)\)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = tupleRegex.exec(raw)) !== null) {
+    const args = match[1]
+      .split(',')
+      .map((s) => unescapeJsString(s.trim().replace(/^["']|["']$/g, '')));
+    const ip = args.find((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a)) || '0.0.0.0';
+    const rawMac = args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a));
+    if (!rawMac) continue;
+    const hostname = pickBestHostname(args, rawMac.toUpperCase().replace(/-/g, ':'), ip);
+    const isOnline = args.some((a) => a.toLowerCase() === 'online');
+    const portInfo = args.find((a) => /ssid|wlan|lan|eth|wifi|5g/i.test(a)) || '';
+    pushDevice(rawMac, ip, hostname, isOnline, portInfo);
+  }
+
+  // Pass 2: Fallback scan for any JSON/JS line containing both IPv4 (192.168.*) and MAC
+  if (devices.length === 0) {
+    const rowRegex =
+      /[^\n;{}]*?(\b192\.168\.\d{1,3}\.\d{1,3}\b)[^\n;{}]*?((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})[^\n;{}]*/g;
+    let rMatch: RegExpExecArray | null;
+    while ((rMatch = rowRegex.exec(raw)) !== null) {
+      const snippet = rMatch[0];
+      const ip = rMatch[1];
+      const mac = rMatch[2];
+      const quoted = Array.from(snippet.matchAll(/["']([^"']{2,48})["']/g)).map((m) =>
+        unescapeJsString(m[1])
+      );
+      const hostname = pickBestHostname(quoted, mac.toUpperCase().replace(/-/g, ':'), ip);
+      const isOnline = !/offline/i.test(snippet);
+      const portInfo = /5g|ssid5|ssid2/i.test(snippet)
+        ? '5G'
+        : /lan|eth/i.test(snippet)
+        ? 'LAN'
+        : 'WIFI';
+      pushDevice(mac, ip, hostname, isOnline, portInfo);
+    }
   }
 
   return devices;

@@ -41,6 +41,7 @@ import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var appContainer: LinearLayout
     private lateinit var appWebView: WebView
     private lateinit var rawRouterContainer: LinearLayout
     private lateinit var rawTopBar: LinearLayout
@@ -61,6 +62,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        appContainer = findViewById(R.id.appContainer)
         appWebView = findViewById(R.id.appWebView)
         rawRouterContainer = findViewById(R.id.rawRouterContainer)
         rawTopBar = findViewById(R.id.rawTopBar)
@@ -88,7 +90,7 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.rootContainer)) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            appWebView.setPadding(0, bars.top, 0, bars.bottom)
+            appContainer.setPadding(0, bars.top, 0, bars.bottom)
             rawTopBar.setPadding(baseH, baseTop + bars.top, baseH, baseTop)
             rawRouterContainer.setPadding(0, 0, 0, bars.bottom)
             insets
@@ -381,7 +383,7 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidRouterBridge {
 
         @JavascriptInterface
-        fun getVersionName(): String = "2.0.0"
+        fun getVersionName(): String = "2.0.1"
 
         @JavascriptInterface
         fun openRouterWeb(path: String) {
@@ -396,7 +398,6 @@ class MainActivity : AppCompatActivity() {
                 lastPassword = password
                 cookieJar.clear()
 
-                // Try HTTP first, then HTTPS if router uses HTTPS
                 val schemes = listOf("http", "https")
                 var connected = false
                 var lastErr = ""
@@ -405,11 +406,9 @@ class MainActivity : AppCompatActivity() {
                     try {
                         routerScheme = scheme
                         cookieJar.clear()
-                        // Step 1: Prime session & fetch anti-CSRF rand token
                         val (_, tokenRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme)
                         val randToken = tokenRaw.replace("\uFEFF", "").trim()
 
-                        // Step 2: Submit credentials (Base64 encoded password per Huawei EchoLife spec)
                         val b64Pass = Base64.encodeToString(
                             password.toByteArray(Charsets.UTF_8),
                             Base64.NO_WRAP
@@ -427,14 +426,12 @@ class MainActivity : AppCompatActivity() {
                             it.equals("Cookie", ignoreCase = true) ||
                             it.contains("sid", ignoreCase = true)
                         }
-                        val verifiedDevices = if (hasSid) {
-                            val (dc, dr) = routerRequest("/html/bbsp/userdevinfo/getuserdevinfo.asp", "GET", null, scheme)
-                            dc in 200..299 && (dr.contains("USERDevice") || !dr.contains("login.cgi"))
-                        } else {
-                            false
+                        if (hasSid) {
+                            // Some Huawei WE firmware builds require touching /index.asp to activate the session
+                            try { routerRequest("/index.asp", "GET", null, scheme) } catch (_: Exception) {}
                         }
 
-                        if (verifiedDevices || (hasSid && !loginBody.contains("err", ignoreCase = true))) {
+                        if (hasSid && !loginBody.contains("err=", ignoreCase = true)) {
                             connected = true
                             break
                         } else if (randToken.isNotEmpty()) {
@@ -464,18 +461,58 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getDevicesRaw(): String {
             return try {
-                val (dc, devicesRaw) = routerRequest("/html/bbsp/userdevinfo/getuserdevinfo.asp")
-                val (_, macRaw) = routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
-                val ok = dc in 200..299 && devicesRaw.isNotBlank()
+                val candidatePaths = listOf(
+                    "/html/bbsp/common/GetLanUserDevInfo.asp",
+                    "/html/bbsp/userdevinfo/getuserdevinfo.asp",
+                    "/html/bbsp/userdevinfo/userdevinfo.asp",
+                    "/html/bbsp/common/GetLanUserDhcpInfo.asp",
+                    "/html/bbsp/common/GetLanUserInfo.asp"
+                )
+                val probeArray = org.json.JSONArray()
+                val combinedDevices = StringBuilder()
+                val diagSummary = StringBuilder()
+
+                for (path in candidatePaths) {
+                    try {
+                        val (code, body) = routerRequest(path, "GET")
+                        if (code in 200..299 && body.isNotBlank()) {
+                            val item = JSONObject().apply {
+                                put("path", path)
+                                put("code", code)
+                                put("body", body)
+                            }
+                            probeArray.put(item)
+                            combinedDevices.append("\n<!-- ").append(path).append(" -->\n").append(body)
+                            diagSummary.append(path).append(" -> ").append(code)
+                                .append(" (").append(body.length).append(" bytes)\n")
+                        } else {
+                            diagSummary.append(path).append(" -> ").append(code).append("\n")
+                        }
+                    } catch (e: Exception) {
+                        diagSummary.append(path).append(" -> ERR: ").append(e.message).append("\n")
+                    }
+                }
+
+                val (macCode, macRaw) = try {
+                    routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp", "GET")
+                } catch (_: Exception) {
+                    Pair(0, "")
+                }
+                diagSummary.append("/wlanmacfilter.asp -> ").append(macCode)
+                    .append(" (").append(macRaw.length).append(" bytes)")
+
                 JSONObject().apply {
-                    put("ok", ok)
-                    put("devicesRaw", devicesRaw)
+                    put("ok", probeArray.length() > 0)
+                    put("devicesRaw", combinedDevices.toString())
                     put("macFilterRaw", macRaw)
+                    put("diag", diagSummary.toString())
+                    put("probes", probeArray)
                 }.toString()
             } catch (e: Exception) {
                 JSONObject().apply {
                     put("ok", false)
                     put("error", e.message ?: "error")
+                    put("diag", e.message ?: "error")
                 }.toString()
             }
         }
