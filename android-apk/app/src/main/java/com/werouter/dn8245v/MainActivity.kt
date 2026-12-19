@@ -73,6 +73,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var lastEngineJsAlert: String = ""
 
+    private val engineEventLog = StringBuilder()
+
     private val engineLock = Any()
 
     @Volatile private var lastHttpMethod: String = ""
@@ -293,11 +295,19 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupEngineWebView() {
         val wv = WebView(this)
-        wv.visibility = View.GONE
+        // Use INVISIBLE + MATCH_PARENT behind opaque appContainer (View.GONE throttles Chromium loads/frames!)
+        wv.visibility = View.INVISIBLE
+        wv.alpha = 0f
+        wv.isFocusable = false
+        wv.isFocusableInTouchMode = false
+        wv.isClickable = false
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            allowContentAccess = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
         }
@@ -305,6 +315,14 @@ class MainActivity : AppCompatActivity() {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(wv, true)
         wv.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (newProgress == 10 || newProgress == 50 || newProgress == 100) {
+                    synchronized(engineEventLog) {
+                        engineEventLog.append("prog=").append(newProgress).append("%; ")
+                    }
+                }
+            }
+
             override fun onJsAlert(
                 view: WebView?,
                 url: String?,
@@ -354,6 +372,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 engineLastLoadError = null
+                if (!url.isNullOrEmpty()) engineCurrentUrl = url
+                synchronized(engineEventLog) {
+                    engineEventLog.append("start(").append(url ?: "").append("); ")
+                }
             }
 
             override fun onReceivedError(
@@ -362,8 +384,27 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 super.onReceivedError(view, request, error)
-                if (request?.isForMainFrame == true) {
-                    engineLastLoadError = error?.description?.toString() ?: "ERR_CONNECTION"
+                val desc = error?.description?.toString() ?: "ERR_CONNECTION"
+                val isMain = request?.isForMainFrame == true
+                synchronized(engineEventLog) {
+                    engineEventLog.append("err(").append(if (isMain) "main" else "sub").append(":").append(desc).append("); ")
+                }
+                if (isMain) {
+                    engineLastLoadError = desc
+                    enginePageLatch?.countDown()
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: android.webkit.WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val code = errorResponse?.statusCode ?: 0
+                val isMain = request?.isForMainFrame == true
+                synchronized(engineEventLog) {
+                    engineEventLog.append("httpErr(").append(if (isMain) "main" else "sub").append(":").append(code).append("); ")
                 }
             }
 
@@ -374,7 +415,12 @@ class MainActivity : AppCompatActivity() {
                 error: SslError?
             ) {
                 val h = try { Uri.parse(error?.url ?: "").host } catch (_: Exception) { null }
-                if (isPrivateLanHost(h)) handler?.proceed() else handler?.cancel()
+                val allow = if (h.isNullOrBlank()) isPrivateLanHost(routerHost) else isPrivateLanHost(h)
+                synchronized(engineEventLog) {
+                    engineEventLog.append("ssl(").append(h ?: "null").append(",err=").append(error?.primaryError ?: -1)
+                        .append(",allow=").append(allow).append("); ")
+                }
+                if (allow) handler?.proceed() else handler?.cancel()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -382,6 +428,9 @@ class MainActivity : AppCompatActivity() {
                 engineCurrentUrl = url ?: ""
                 syncWebViewCookiesBack()
                 try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                synchronized(engineEventLog) {
+                    engineEventLog.append("finish(").append(url ?: "").append("); ")
+                }
                 val target = engineTargetUrlPrefix
                 if (target.isEmpty() || (url != null && url.contains(target, ignoreCase = true))) {
                     enginePageLatch?.countDown()
@@ -390,7 +439,11 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<FrameLayout>(R.id.rootContainer).addView(
             wv,
-            FrameLayout.LayoutParams(1, 1)
+            0,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
         )
         engineWebView = wv
     }
@@ -432,6 +485,7 @@ class MainActivity : AppCompatActivity() {
         if (Looper.myLooper() == Looper.getMainLooper()) return false
         val loadLatch = CountDownLatch(1)
         engineLastLoadError = null
+        synchronized(engineEventLog) { engineEventLog.setLength(0) }
         val pathOnly = try { Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
         engineTargetUrlPrefix = if (pathOnly.length > 1) pathOnly else ""
         enginePageLatch = loadLatch
@@ -518,7 +572,7 @@ class MainActivity : AppCompatActivity() {
         appWebView.visibility = View.GONE
         rawRouterContainer.visibility = View.VISIBLE
         setDarkStatusBar(true)
-        syncCookiesToWebView()
+        try { CookieManager.getInstance().flush() } catch (_: Exception) {}
         rawRouterWebView.loadUrl("$routerScheme://$routerHost$safePath")
     }
 
@@ -1266,31 +1320,47 @@ class MainActivity : AppCompatActivity() {
         synchronized(engineLock) {
             for (attempt in 1..2) {
                 lastEngineJsAlert = ""
-                val loaded = loadUrlInEngineWebView(rootUrl, 550L, 8000L)
+                val loaded = loadUrlInEngineWebView(rootUrl, 600L, 11000L)
                 val loadErr = engineLastLoadError
+                val evLog = synchronized(engineEventLog) { engineEventLog.toString() }
                 trace.append("LOAD ").append(rootUrl).append(" (try ").append(attempt).append(") -> ")
                     .append(if (loaded) "OK" else "ERR(${loadErr ?: "timeout"})")
-                    .append(" url=").append(engineCurrentUrl).append("\n")
+                    .append(" url=").append(engineCurrentUrl)
+                    .append(" events=[").append(evLog).append("]\n")
 
-                if (!loaded && loadErr != null) {
+                val domSnap = evalJsInEngineWebView(
+                    "(function(){ return JSON.stringify({ rs: document.readyState || '', len: document.documentElement ? document.documentElement.outerHTML.length : 0, frames: window.frames ? window.frames.length : 0, head: (document.documentElement ? document.documentElement.outerHTML : '').slice(0, 500) }); })()",
+                    2000L
+                ) ?: ""
+                val snapObj = try { JSONObject(domSnap) } catch (_: Exception) { null }
+                val readyState = snapObj?.optString("rs", "") ?: ""
+                val htmlLen = snapObj?.optInt("len", 0) ?: 0
+                val framesCount = snapObj?.optInt("frames", 0) ?: 0
+                val htmlHead = snapObj?.optString("head", "") ?: ""
+                trace.append("DOM readyState=").append(readyState)
+                    .append(" htmlLen=").append(htmlLen)
+                    .append(" frames=").append(framesCount).append("\n")
+
+                if (loadErr != null || (!loaded && htmlLen < 50)) {
+                    val reason = loadErr ?: "WebView load timeout ($evLog)"
                     lastLoginMethod = "WEBVIEW"
                     lastLoginUrl = rootUrl
                     lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<webview-form>"
                     lastLoginCode = 0
-                    lastLoginResponse = "WebView Load Error: $loadErr"
+                    lastLoginResponse = "WebView Load Error: $reason\n$htmlHead"
                     lastLoginTime = nowTimeStr()
                     lastLoginTrace = trace.toString()
-                    throw java.io.IOException(loadErr)
+                    throw java.io.IOException(reason)
                 }
 
                 // Wait briefly for frames / JS login fields to render
                 var formFound = false
-                val waitFormDeadline = System.currentTimeMillis() + 2600L
+                val waitFormDeadline = System.currentTimeMillis() + 3000L
                 val probeFormJs = """
                     (function() {
                       function scan(doc) {
                         if (!doc) return false;
-                        var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[type="text"]');
+                        var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[id*="user" i], input[type="text"]');
                         var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[name="password"], input[type="password"]');
                         return !!(u && p);
                       }
@@ -1299,6 +1369,11 @@ class MainActivity : AppCompatActivity() {
                       for (var i = 0; i < fs.length; i++) {
                         try {
                           if (scan(fs[i].contentDocument || fs[i].contentWindow.document)) return 'FRAME_' + i;
+                        } catch (e) {}
+                      }
+                      for (var j = 0; j < window.frames.length; j++) {
+                        try {
+                          if (scan(window.frames[j].document)) return 'WFRAME_' + j;
                         } catch (e) {}
                       }
                       return '';
@@ -1389,6 +1464,12 @@ class MainActivity : AppCompatActivity() {
                             try {
                               var r = tryInDoc(fs[i].contentDocument || fs[i].contentWindow.document, fs[i].contentWindow);
                               if (r) return 'FRAME_' + i + ':' + r;
+                            } catch(e) {}
+                          }
+                          for (var j = 0; j < window.frames.length; j++) {
+                            try {
+                              var r2 = tryInDoc(window.frames[j].document, window.frames[j]);
+                              if (r2) return 'WFRAME_' + j + ':' + r2;
                             } catch(e) {}
                           }
                           return 'NO_FORM';
@@ -1503,7 +1584,8 @@ class MainActivity : AppCompatActivity() {
                         "تعذّر العثور على نموذج الدخول في صفحة الراوتر ($finalHref)."
                     }
                     trace.append("Timeout/no nav. href=").append(finalHref)
-                        .append(" body=").append(lastBodySnippet.take(250)).append("\n")
+                        .append(" body=").append(lastBodySnippet.take(250))
+                        .append("\nhtmlHead=").append(htmlHead.take(400)).append("\n")
                 }
                 break
             }
