@@ -94,13 +94,13 @@ export function buildLoginRequestSpec(creds: RouterCredentials): CommandLogEntry
   return {
     id: buildCommandId(),
     timestamp: formatTimeNow(),
-    action: 'تسجيل الدخول (/asp/Login.asp)',
-    method: 'POST',
-    url: `${base}/asp/Login.asp`,
-    body: `UserName=${encodeURIComponent(creds.username)}&PassWord=${maskedPass}&Language=english&x.X_HW_Token=<rand_token>`,
+    action: 'تسجيل الدخول عبر صفحة الراوتر (WebView)',
+    method: 'WEBVIEW',
+    url: `${base}/`,
+    body: `UserName=${encodeURIComponent(creds.username)}&PassWord=${maskedPass}`,
     statusNote: hasNativeAndroidBridge()
-      ? 'يجلب الرمز من /asp/GetRandCount.asp ثم يسجل الدخول مباشرة عبر تطبيق الأندرويد.'
-      : 'يتطلب جلب الرمز أولاً من /asp/GetRandCount.asp',
+      ? `يفتح ${base}/ داخل WebView ويُسجّل الدخول عبر نموذج الراوتر نفسه مع حفظ الكوكيز.`
+      : `يتصل بـ ${base}/ مباشرة داخل تطبيق الأندرويد WebView لتجنب قيود CORS وشهادة SSL.`,
   };
 }
 
@@ -248,42 +248,14 @@ export async function attemptRouterLogin(
     }
   }
 
-  if (isPageHttps()) {
-    return {
-      ok: false,
-      reason: 'mixed-content',
-      message:
-        'المتصفح يعمل عبر HTTPS ولذلك يمنع الاتصال المباشر بعنوان http://' +
-        host +
-        ' (Mixed Content + CORS). استخدم تطبيق الأندرويد أو وضع المعاينة أو الوسيط المحلي.',
-    };
-  }
-
-  try {
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 3500);
-    await fetch(`http://${host}/asp/GetRandCount.asp`, {
-      method: 'GET',
-      credentials: 'include',
-      signal: controller.signal,
-    });
-    window.clearTimeout(timeout);
-    return {
-      ok: false,
-      reason: 'cors-or-unreachable',
-      message:
-        'وصل الطلب للشبكة لكن الراوتر لا يرسل ترويسات CORS للمتصفح، لذا يلزم تطبيق الأندرويد أو الوسيط المحلي.',
-    };
-  } catch {
-    return {
-      ok: false,
-      reason: 'cors-or-unreachable',
-      message:
-        'تعذّر الوصول مباشرة إلى ' +
-        host +
-        ' من المتصفح بسبب قيود CORS أو لأن الجهاز ليس على نفس شبكة الواي فاي.',
-    };
-  }
+  return {
+    ok: false,
+    reason: isPageHttps() ? 'mixed-content' : 'cors-or-unreachable',
+    message:
+      'لا يتصل التطبيق المحلي بعنوان https://' +
+      host +
+      ' عبر المتصفح مباشرة لتجنب حظر CORS وشهادة SSL الذاتية. استخدم تطبيق الأندرويد (WebView) أو فعّل الوسيط المحلي.',
+  };
 }
 
 export async function fetchLiveDevices(

@@ -4,9 +4,7 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
-import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -28,23 +26,12 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.net.URL
 import java.net.URLEncoder
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -76,6 +63,17 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var engineTargetUrlPrefix: String = ""
+
+    @Volatile
+    private var engineCurrentUrl: String = ""
+
+    @Volatile
+    private var engineLastLoadError: String? = null
+
+    @Volatile
+    private var lastEngineJsAlert: String = ""
+
+    private val engineLock = Any()
 
     @Volatile private var lastHttpMethod: String = ""
     @Volatile private var lastHttpUrl: String = ""
@@ -130,6 +128,7 @@ class MainActivity : AppCompatActivity() {
         rawProgressBar = findViewById(R.id.rawProgressBar)
         txtRawTitle = findViewById(R.id.txtRawTitle)
 
+        CookieManager.getInstance().setAcceptCookie(true)
         applyInsets()
         setupAppWebView()
         setupRawRouterWebView()
@@ -139,6 +138,21 @@ class MainActivity : AppCompatActivity() {
 
         // Launch our own Arabic React UI directly inside the APK
         appWebView.loadUrl("file:///android_asset/web/index.html")
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+    }
+
+    override fun onDestroy() {
+        try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+        super.onDestroy()
     }
 
     private fun applyInsets() {
@@ -283,17 +297,75 @@ class MainActivity : AppCompatActivity() {
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            databaseEnabled = true
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(wv, true)
-        wv.webChromeClient = WebChromeClient()
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onJsAlert(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: android.webkit.JsResult?
+            ): Boolean {
+                if (!message.isNullOrBlank()) {
+                    lastEngineJsAlert = message.trim()
+                }
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsConfirm(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: android.webkit.JsResult?
+            ): Boolean {
+                if (!message.isNullOrBlank()) {
+                    lastEngineJsAlert = message.trim()
+                }
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: android.webkit.JsPromptResult?
+            ): Boolean {
+                if (!message.isNullOrBlank()) {
+                    lastEngineJsAlert = message.trim()
+                }
+                result?.cancel()
+                return true
+            }
+        }
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean = false
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                engineLastLoadError = null
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    engineLastLoadError = error?.description?.toString() ?: "ERR_CONNECTION"
+                }
+            }
 
             @SuppressLint("WebViewClientOnReceivedSslError")
             override fun onReceivedSslError(
@@ -307,8 +379,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                engineCurrentUrl = url ?: ""
+                syncWebViewCookiesBack()
+                try { CookieManager.getInstance().flush() } catch (_: Exception) {}
                 val target = engineTargetUrlPrefix
-                if (target.isEmpty() || (url != null && url.contains(target))) {
+                if (target.isEmpty() || (url != null && url.contains(target, ignoreCase = true))) {
                     enginePageLatch?.countDown()
                 }
             }
@@ -348,45 +423,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadUrlInEngineWebView(
+        url: String,
+        waitAfterLoadMs: Long = 450L,
+        timeoutMs: Long = 7000L
+    ): Boolean {
+        val wv = engineWebView ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        val loadLatch = CountDownLatch(1)
+        engineLastLoadError = null
+        val pathOnly = try { Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
+        engineTargetUrlPrefix = if (pathOnly.length > 1) pathOnly else ""
+        enginePageLatch = loadLatch
+
+        runOnUiThread {
+            wv.loadUrl(url)
+        }
+        val loaded = loadLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        if (waitAfterLoadMs > 0) {
+            try { Thread.sleep(waitAfterLoadMs) } catch (_: InterruptedException) {}
+        }
+        syncWebViewCookiesBack()
+        return loaded && engineLastLoadError == null
+    }
+
+    private fun evalJsInEngineWebView(js: String, timeoutMs: Long = 3500L): String? {
+        val wv = engineWebView ?: return null
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        val jsLatch = CountDownLatch(1)
+        var jsResult: String? = null
+        runOnUiThread {
+            wv.evaluateJavascript(js) { res ->
+                jsResult = decodeEvaluatedJsString(res)
+                jsLatch.countDown()
+            }
+        }
+        jsLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return jsResult
+    }
+
+    private fun ensureEngineOnRouterOrigin(schemeOverride: String? = null) {
+        val scheme = schemeOverride ?: routerScheme
+        val expectedBase = "$scheme://$routerHost"
+        if (!engineCurrentUrl.startsWith(expectedBase, ignoreCase = true)) {
+            loadUrlInEngineWebView("$expectedBase/", 300L, 6000L)
+        }
+    }
+
     private fun runPageInEngineWebView(
         path: String,
         jsAfterLoad: String,
         waitAfterLoadMs: Long = 550L,
         timeoutMs: Long = 5500L
     ): String? {
-        val wv = engineWebView ?: return null
         if (Looper.myLooper() == Looper.getMainLooper()) return null
         val safePath = if (path.startsWith("/")) path else "/$path"
         val fullUrl = "$routerScheme://$routerHost$safePath"
-        val loadLatch = CountDownLatch(1)
-        engineTargetUrlPrefix = safePath.substringBefore('?')
-        enginePageLatch = loadLatch
-
-        runOnUiThread {
-            syncCookiesToWebView()
-            wv.loadUrl(fullUrl)
+        synchronized(engineLock) {
+            if (!loadUrlInEngineWebView(fullUrl, waitAfterLoadMs, timeoutMs)) return null
+            val res = evalJsInEngineWebView(jsAfterLoad, 3500L)
+            syncWebViewCookiesBack()
+            return res
         }
-
-        val loaded = loadLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
-        if (!loaded) return null
-        if (waitAfterLoadMs > 0) {
-            try {
-                Thread.sleep(waitAfterLoadMs)
-            } catch (_: InterruptedException) {
-            }
-        }
-
-        val jsLatch = CountDownLatch(1)
-        var jsResult: String? = null
-        runOnUiThread {
-            wv.evaluateJavascript(jsAfterLoad) { res ->
-                jsResult = decodeEvaluatedJsString(res)
-                jsLatch.countDown()
-            }
-        }
-        jsLatch.await(2500L, TimeUnit.MILLISECONDS)
-        syncWebViewCookiesBack()
-        return jsResult
     }
 
     private fun decodeEvaluatedJsString(raw: String?): String? {
@@ -466,45 +564,6 @@ class MainActivity : AppCompatActivity() {
     private fun buildCookieHeader(): String =
         cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-    private fun captureCookies(conn: HttpURLConnection): List<String> {
-        val captured = mutableListOf<String>()
-        conn.headerFields?.forEach { (key, values) ->
-            if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
-                values.forEach { raw ->
-                    captured.add(raw)
-                    val pair = raw.substringBefore(";").trim()
-                    val eq = pair.indexOf('=')
-                    if (eq > 0) {
-                        val name = pair.substring(0, eq).trim()
-                        val value = pair.substring(eq + 1).trim()
-                        if (value.isEmpty() || value.equals("\"\"", ignoreCase = true)) {
-                            cookieJar.remove(name)
-                        } else {
-                            cookieJar[name] = value
-                        }
-                    }
-                }
-            }
-        }
-        return captured
-    }
-
-    /**
-     * Scoped HTTPS trust helper used ONLY for private LAN router IPs
-     * (Huawei DN8245V-56 uses a self-signed certificate on some WE firmware).
-     */
-    private fun configureLanSsl(conn: HttpsURLConnection) {
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        })
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, trustAll, SecureRandom())
-        conn.sslSocketFactory = ctx.socketFactory
-        conn.setHostnameVerifier { hostname, _ -> isPrivateLanHost(hostname) }
-    }
-
     private data class HttpResponseMeta(
         val code: Int,
         val body: String,
@@ -522,51 +581,93 @@ class MainActivity : AppCompatActivity() {
         readTimeoutMs: Int = 7000
     ): HttpResponseMeta {
         val scheme = schemeOverride ?: routerScheme
-        val fullUrl = if (path.startsWith("http")) path else "$scheme://$routerHost$path"
-        val conn = (URL(fullUrl).openConnection() as HttpURLConnection)
-        if (conn is HttpsURLConnection && isPrivateLanHost(URL(fullUrl).host)) {
-            configureLanSsl(conn)
-        }
-        conn.requestMethod = method
-        conn.connectTimeout = connectTimeoutMs
-        conn.readTimeout = readTimeoutMs
-        conn.instanceFollowRedirects = false
-        val ref = if (!refererPath.isNullOrBlank()) {
-            val safeRef = if (refererPath.startsWith("/")) refererPath else "/$refererPath"
-            "$scheme://$routerHost$safeRef"
+        val relPath = if (path.startsWith("http", true)) {
+            val u = Uri.parse(path)
+            val q = u.encodedQuery
+            (u.encodedPath ?: "/") + if (!q.isNullOrEmpty()) "?$q" else ""
+        } else if (path.startsWith("/")) {
+            path
         } else {
-            "$scheme://$routerHost/"
+            "/$path"
         }
-        conn.setRequestProperty("Referer", ref)
-        conn.setRequestProperty("Origin", "$scheme://$routerHost")
-        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android)")
-        val cookies = buildCookieHeader()
-        if (cookies.isNotEmpty()) {
-            conn.setRequestProperty("Cookie", cookies)
-        }
-        if (method == "POST" && formBody != null) {
-            conn.doOutput = true
-            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
-                it.write(formBody)
-                it.flush()
+        val fullUrl = "$scheme://$routerHost$relPath"
+        val totalTimeoutMs = (connectTimeoutMs + readTimeoutMs).coerceIn(3000, 12000).toLong()
+
+        var code = 0
+        var text = ""
+        var finalUrl = ""
+        var fetchErr = ""
+
+        synchronized(engineLock) {
+            ensureEngineOnRouterOrigin(scheme)
+            val resKey = "__weReq_${System.nanoTime()}"
+            val urlLiteral = JSONObject.quote(relPath)
+            val methodLiteral = JSONObject.quote(method.uppercase())
+            val bodyLiteral = if (method.equals("POST", true) && formBody != null) JSONObject.quote(formBody) else "null"
+            val asyncJs = """
+                (function() {
+                  window['$resKey'] = null;
+                  var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                  var tm = setTimeout(function() { if (ctrl) ctrl.abort(); }, ${totalTimeoutMs - 400});
+                  var opts = {
+                    method: $methodLiteral,
+                    credentials: 'include'
+                  };
+                  if (ctrl) opts.signal = ctrl.signal;
+                  if ($bodyLiteral !== null) {
+                    opts.headers = { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' };
+                    opts.body = $bodyLiteral;
+                  }
+                  fetch($urlLiteral, opts).then(function(r) {
+                    return r.text().then(function(t) {
+                      clearTimeout(tm);
+                      window['$resKey'] = JSON.stringify({ code: r.status, url: r.url || '', redirected: !!r.redirected, body: t });
+                    });
+                  }).catch(function(e) {
+                    clearTimeout(tm);
+                    window['$resKey'] = JSON.stringify({ code: 0, url: '', redirected: false, body: '', error: (e && e.message) ? e.message : 'fetch_error' });
+                  });
+                  return 'STARTED';
+                })();
+            """.trimIndent()
+
+            evalJsInEngineWebView(asyncJs, 2000L)
+            val deadline = System.currentTimeMillis() + totalTimeoutMs
+            var rawJson: String? = null
+            while (System.currentTimeMillis() < deadline) {
+                val polled = evalJsInEngineWebView(
+                    "(function(){ var v = window['$resKey']; if (v) { try { delete window['$resKey']; } catch(e){} } return v || ''; })()",
+                    1500L
+                )
+                if (!polled.isNullOrEmpty()) {
+                    rawJson = polled
+                    break
+                }
+                try { Thread.sleep(90L) } catch (_: InterruptedException) { break }
             }
-        }
-        val code = conn.responseCode
-        val setCookies = captureCookies(conn)
-        val stream = if (code >= 400) conn.errorStream else conn.inputStream
-        val text = if (stream != null) {
-            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-        } else {
-            ""
-        }
-        val location = conn.getHeaderField("Location")
-        conn.disconnect()
-        if (code in 301..303 && !location.isNullOrBlank()) {
-            if (location.startsWith("https://")) {
-                routerScheme = "https"
+            if (rawJson.isNullOrEmpty()) {
+                evalJsInEngineWebView("try { delete window['$resKey']; } catch(e){}", 1000L)
+                fetchErr = "WEBVIEW_FETCH_TIMEOUT"
+            } else {
+                try {
+                    val obj = JSONObject(rawJson)
+                    code = obj.optInt("code", 0)
+                    text = obj.optString("body", "")
+                    finalUrl = obj.optString("url", "")
+                    fetchErr = obj.optString("error", "")
+                } catch (_: Exception) {
+                    fetchErr = "INVALID_JSON"
+                }
             }
+            syncWebViewCookiesBack()
+            try { CookieManager.getInstance().flush() } catch (_: Exception) {}
         }
+
+        if (code == 0 && fetchErr.isNotEmpty()) {
+            throw java.io.IOException("WebView fetch failed: $fetchErr")
+        }
+
+        val location = if (finalUrl.isNotEmpty() && !finalUrl.endsWith(relPath)) finalUrl else null
         val ts = nowTimeStr()
         val safeBody = sanitizeDebugBody(formBody)
         val trimmedResp = text.take(4500)
@@ -595,7 +696,7 @@ class MainActivity : AppCompatActivity() {
             lastFailedResponse = trimmedResp
             lastFailedTime = ts
         }
-        return HttpResponseMeta(code, text, location, setCookies)
+        return HttpResponseMeta(code, text, location, emptyList())
     }
 
     private fun routerRequest(
@@ -1086,103 +1187,48 @@ class MainActivity : AppCompatActivity() {
 
     private fun performCleanLogout(scheme: String = routerScheme): String {
         val log = StringBuilder()
-        val logoutToken = try {
-            val (_, tkRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme, "/", 1500, 2000)
-            tkRaw.replace("\uFEFF", "").trim()
-        } catch (_: Exception) {
-            sessionEmbeddedToken
-        }
-        val tkParam = if (logoutToken.isNotEmpty()) {
-            "x.X_HW_Token=${URLEncoder.encode(logoutToken, "UTF-8")}"
-        } else {
-            ""
-        }
-        val logoutCalls = listOf(
-            Triple("/logout.cgi", "POST", tkParam),
-            Triple("/asp/Logout.asp", "POST", tkParam),
-            Triple("/html/ssmp/common/logout.cgi", "POST", tkParam),
-            Triple("/logout.cgi", "GET", null)
-        )
-        for ((ep, method, body) in logoutCalls) {
-            try {
-                val meta = routerRequestWithMeta(ep, method, body, scheme, "/index.asp", 1500, 2000)
-                log.append(method).append(" ").append(ep).append(" -> ").append(meta.code).append("\n")
-                if (meta.code in 200..399) break
+        if (engineCurrentUrl.startsWith("$scheme://$routerHost", ignoreCase = true)) {
+            val logoutToken = try {
+                val (_, tkRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme, "/", 1200, 1500)
+                val cleaned = tkRaw.replace("\uFEFF", "").trim()
+                if (cleaned.matches(Regex("""^[0-9a-fA-F]{16,128}$"""))) cleaned else sessionEmbeddedToken
             } catch (_: Exception) {
+                sessionEmbeddedToken
+            }
+            val tkParam = if (logoutToken.isNotEmpty()) {
+                "x.X_HW_Token=${URLEncoder.encode(logoutToken, "UTF-8")}"
+            } else {
+                ""
+            }
+            val logoutCalls = listOf(
+                Triple("/logout.cgi", "POST", tkParam),
+                Triple("/asp/Logout.asp", "POST", tkParam),
+                Triple("/logout.cgi", "GET", null)
+            )
+            for ((ep, method, body) in logoutCalls) {
+                try {
+                    val meta = routerRequestWithMeta(ep, method, body, scheme, "/index.asp", 1200, 1500)
+                    log.append(method).append(" ").append(ep).append(" -> ").append(meta.code).append("\n")
+                    if (meta.code in 200..399) break
+                } catch (_: Exception) {
+                }
             }
         }
         cookieJar.clear()
+        engineCurrentUrl = ""
+        rawAutoFilled = false
+        val clearLatch = CountDownLatch(1)
         runOnUiThread {
             try {
-                CookieManager.getInstance().removeAllCookies(null)
-                CookieManager.getInstance().flush()
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies { clearLatch.countDown() }
+                cm.flush()
             } catch (_: Exception) {
+                clearLatch.countDown()
             }
         }
+        try { clearLatch.await(800L, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
         return log.toString()
-    }
-
-    private fun extractRouterLoginError(code: Int, body: String, location: String?): String {
-        val loc = location ?: ""
-        val locErrMatch = Regex("""(?:err|LoginErr|FailReason)=([^&\s]+)""", RegexOption.IGNORE_CASE).find(loc)
-        if (locErrMatch != null) {
-            val v = locErrMatch.groupValues[1].trim()
-            if (v.isNotEmpty() && v != "0" && v != "none") {
-                return "رد الراوتر برفض الدخول (Location: $loc)"
-            }
-        }
-
-        val errInfoMatch = Regex(
-            """(?:GetErrStr|ShowErr|ErrMsg|LoginFailStr|alert)\s*\(\s*["']([^"']{3,220})["']\s*\)""",
-            RegexOption.IGNORE_CASE
-        ).find(body)
-        if (errInfoMatch != null) {
-            val msg = errInfoMatch.groupValues[1].trim()
-            if (!msg.contains("function", true)) return msg
-        }
-
-        val varErrMatch = Regex(
-            """(?:var\s+(?:errStr|ErrorMsg|LoginErrStr|FailInfo)\s*=\s*|innerHTML\s*=\s*)["']([^"']{4,200})["']""",
-            RegexOption.IGNORE_CASE
-        ).find(body)
-        if (varErrMatch != null) {
-            return varErrMatch.groupValues[1].trim()
-        }
-
-        val visibleErrMatch = Regex(
-            """<(?:div|span|p|td)[^>]*\b(?:id|class)=["'][^"']*(?:err|warn|loginfail)[^"']*["'][^>]*>([\s\S]*?)</(?:div|span|p|td)>""",
-            RegexOption.IGNORE_CASE
-        ).find(body)
-        if (visibleErrMatch != null && !Regex("""display\s*:\s*none""", RegexOption.IGNORE_CASE).containsMatchIn(visibleErrMatch.value)) {
-            val cleaned = visibleErrMatch.groupValues[1].replace(Regex("""<[^>]+>"""), " ").replace(Regex("""\s+"""), " ").trim()
-            if (cleaned.length >= 4 && !Regex("""UserName|PassWord|Username|Password""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
-                return cleaned
-            }
-        }
-
-        val hexErr = bodyHasHuaweiError(body)
-        if (hexErr != null && hexErr != "session_expired") {
-            return "رفض الراوتر تسجيل الدخول ($hexErr)"
-        }
-
-        val errCodeNum = Regex("""(?:LoginTimes|ErrValue|errCode)\s*[:=]\s*["']?(-?\d+)""", RegexOption.IGNORE_CASE).find(body)?.groupValues?.get(1)
-        if (errCodeNum != null && errCodeNum != "0") {
-            return "رد الراوتر برفض الدخول (HTTP $code, code=$errCodeNum)"
-        }
-
-        if (code >= 400) {
-            val plain = body
-                .replace(Regex("""<script[\s\S]*?</script>""", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("""<style[\s\S]*?</style>""", RegexOption.IGNORE_CASE), " ")
-                .replace(Regex("""<[^>]+>"""), " ")
-                .replace(Regex("""\s+"""), " ")
-                .trim()
-            if (plain.isNotEmpty()) {
-                return "HTTP $code: ${plain.take(220)}"
-            }
-            return "رفض الراوتر الطلب (HTTP $code)"
-        }
-        return ""
     }
 
     private fun isAnotherAdminSessionError(errText: String, body: String, location: String?): Boolean {
@@ -1193,68 +1239,18 @@ class MainActivity : AppCompatActivity() {
         ).containsMatchIn(combined)
     }
 
-    private fun hasActiveSidCookie(): Boolean = cookieJar.keys.any {
-        it.equals("sid", ignoreCase = true) ||
-            (it.contains("sid", ignoreCase = true) && !cookieJar[it].isNullOrBlank())
+    private fun hasActiveSidCookie(): Boolean {
+        syncWebViewCookiesBack()
+        return cookieJar.keys.any {
+            it.equals("sid", ignoreCase = true) ||
+                (it.contains("sid", ignoreCase = true) && !cookieJar[it].isNullOrBlank())
+        }
     }
 
     private fun containsWindowLocation(body: String): Boolean =
         body.contains("window.location", ignoreCase = true)
 
-    private fun isJsSslRedirectStub(meta: HttpResponseMeta): Boolean {
-        if (meta.location?.startsWith("https://", ignoreCase = true) == true) return true
-        val b = meta.body
-        return (b.contains("SSLPort") && b.contains("SSLHostIp") && b.contains("https://", ignoreCase = true)) ||
-            Regex("""window\.location\s*=\s*["']https://""", RegexOption.IGNORE_CASE).containsMatchIn(b)
-    }
-
-    private fun evaluateLoginAttempt(meta: HttpResponseMeta, hadSidBefore: Boolean): Triple<Boolean, String, Boolean> {
-        val loc = meta.location ?: ""
-        var errText = extractRouterLoginError(meta.code, meta.body, meta.location)
-        val bodyLower = meta.body.lowercase()
-        val hasErrQuery = loc.contains("err=", ignoreCase = true) || bodyLower.contains("err=")
-        val redirectsToMain = meta.code in 301..303 &&
-            (loc.contains("index.asp", true) || loc.contains("frame.asp", true) || loc.contains("mainpage.asp", true)) &&
-            !hasErrQuery
-
-        val setSidNew = meta.setCookies.any { sc ->
-            val pair = sc.substringBefore(";").trim()
-            val k = pair.substringBefore("=").trim()
-            val v = pair.substringAfter("=", "").trim()
-            (k.equals("sid", true) || k.contains("sid", true)) && v.isNotEmpty()
-        }
-        val hasSid = setSidNew || (!hadSidBefore && hasActiveSidCookie())
-        val explicitLoginFormReturned = Regex("""id=["']txt_Password["']|name=["']PassWord["']""", RegexOption.IGNORE_CASE)
-            .containsMatchIn(meta.body)
-        val hasWinLoc = containsWindowLocation(meta.body)
-        val jsRedirectsToMainWithSid = setSidNew &&
-            (bodyLower.contains("index.asp") || bodyLower.contains("frame.asp") || bodyLower.contains("mainpage.asp")) &&
-            !bodyLower.contains("sslport") &&
-            !bodyLower.contains("txt_password") &&
-            !hasErrQuery &&
-            errText.isEmpty()
-
-        // Any response containing window.location (without a genuine sid redirect to mainpage) is a redirect/error, never success!
-        if (hasWinLoc && !jsRedirectsToMainWithSid && errText.isEmpty()) {
-            errText = "أعاد الراوتر صفحة تحويل (window.location) بدل إتمام تسجيل الدخول"
-        }
-
-        val succeeded = !hasErrQuery &&
-            errText.isEmpty() &&
-            !explicitLoginFormReturned &&
-            (!hasWinLoc || jsRedirectsToMainWithSid) &&
-            (setSidNew || hasSid || redirectsToMain || jsRedirectsToMainWithSid)
-
-        // Fallback to alternate endpoint (/login.cgi <-> /asp/Login.asp) if this endpoint returned 403/404/405 or didn't set a session cookie and didn't report an auth error
-        val shouldTryAlternateEndpoint = !succeeded &&
-            !setSidNew &&
-            !hasErrQuery &&
-            (errText.isEmpty() || meta.code == 403 || meta.code == 404 || meta.code == 405)
-
-        return Triple(succeeded, errText, shouldTryAlternateEndpoint)
-    }
-
-    private fun executeSingleLoginFlow(
+    private fun performWebViewLogin(
         scheme: String,
         username: String,
         password: String,
@@ -1262,203 +1258,290 @@ class MainActivity : AppCompatActivity() {
     ): Triple<Boolean, String, String> {
         val trace = StringBuilder(tracePrefix)
         routerScheme = scheme
-        cookieJar.clear()
-
-        // 1. Touch the real login entry page ('/' first, then '/login.asp', then '/asp/Login.asp')
-        // so we acquire initial cookies, proper Referer, and detect exact form action (/login.cgi vs /asp/Login.asp)
-        var loginPagePath = "/"
-        var loginPageHtml = ""
-        for (candidatePage in listOf("/", "/login.asp", "/asp/Login.asp")) {
-            try {
-                var currentPath = candidatePage
-                var initMeta = routerRequestWithMeta(currentPath, "GET", null, scheme, "/", 3000, 4500)
-                var hops = 0
-                while (initMeta.code in 301..303 && !initMeta.location.isNullOrBlank() && hops < 2) {
-                    val loc = initMeta.location!!
-                    if (scheme == "http" && loc.startsWith("https://", ignoreCase = true)) {
-                        throw IllegalStateException("REDIRECT_TO_HTTPS")
-                    }
-                    val nextPath = if (loc.startsWith("http", true)) {
-                        Uri.parse(loc).encodedPath ?: "/"
-                    } else if (loc.startsWith("/")) {
-                        loc
-                    } else {
-                        "/$loc"
-                    }
-                    currentPath = nextPath
-                    initMeta = routerRequestWithMeta(currentPath, "GET", null, scheme, "/", 3000, 4500)
-                    hops++
-                }
-                if (scheme == "http" && isJsSslRedirectStub(initMeta)) {
-                    trace.append("HTTP returned SSLPort JS redirect -> switching to HTTPS\n")
-                    lastLoginTrace = trace.toString()
-                    throw IllegalStateException("REDIRECT_TO_HTTPS")
-                }
-                trace.append("GET ").append(scheme).append("://").append(routerHost).append(currentPath)
-                    .append(" -> ").append(initMeta.code)
-                    .append(" len=").append(initMeta.body.length)
-                    .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
-                if (initMeta.code in 200..299 && initMeta.body.isNotBlank()) {
-                    loginPagePath = currentPath
-                    loginPageHtml = initMeta.body
-                    break
-                }
-            } catch (e: IllegalStateException) {
-                if (e.message == "REDIRECT_TO_HTTPS") throw e
-                trace.append("GET ").append(candidatePage).append(" -> ERR: ").append(e.message).append("\n")
-            } catch (e: Exception) {
-                trace.append("GET ").append(candidatePage).append(" -> ERR: ").append(e.message).append("\n")
-            }
-        }
-
-        val detectedActionRaw = Regex(
-            """(?:action\s*=|setAction\s*\(\s*|SubmitForm\s*\(\s*)["']/?([^"'\s)]*(?:login\.cgi|Login\.asp))["']""",
-            RegexOption.IGNORE_CASE
-        ).find(loginPageHtml)?.groupValues?.get(1)
-        val detectedAction = detectedActionRaw?.let { if (it.startsWith("/")) it else "/$it" }
-        val hasLoginCgiHint = detectedAction?.contains("login.cgi", true) == true ||
-            loginPageHtml.contains("login.cgi", ignoreCase = true)
-        val endpointsToTry = when {
-            detectedAction != null && detectedAction.contains("Login.asp", true) ->
-                listOf(detectedAction, "/login.cgi")
-            detectedAction != null && detectedAction.contains("login.cgi", true) ->
-                listOf(detectedAction, "/asp/Login.asp")
-            hasLoginCgiHint || loginPagePath == "/" ->
-                listOf("/login.cgi", "/asp/Login.asp")
-            else ->
-                listOf("/asp/Login.asp", "/login.cgi")
-        }.distinct()
-        trace.append("loginPage=").append(loginPagePath)
-            .append(" detectedAction=").append(detectedAction ?: "auto")
-            .append(" order=").append(endpointsToTry.joinToString(" -> ")).append("\n")
-
-        val b64Pass = Base64.encodeToString(password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-
-        fun attemptEndpoint(endpoint: String): Triple<Boolean, String, Boolean> {
-            // Standard Huawei login JS sets Cookie=body:Language:english:id=-1 before submitting /login.cgi
-            if (endpoint.contains("login.cgi", true) && !cookieJar.containsKey("Cookie")) {
-                cookieJar["Cookie"] = "body:Language:english:id=-1"
-            }
-
-            val randMeta = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, loginPagePath, 3500, 5000)
-            if (scheme == "http" && isJsSslRedirectStub(randMeta)) {
-                trace.append("GET /asp/GetRandCount.asp returned SSLPort JS redirect -> switching to HTTPS\n")
-                lastLoginTrace = trace.toString()
-                throw IllegalStateException("REDIRECT_TO_HTTPS")
-            }
-            val randToken = randMeta.body.replace("\uFEFF", "").trim()
-            trace.append("GET /asp/GetRandCount.asp -> ").append(randMeta.code)
-                .append(" tokenLen=").append(randToken.length)
-                .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
-
-            if (containsWindowLocation(randMeta.body) || randToken.startsWith("<") || randToken.length > 256) {
-                lastLoginMethod = "GET"
-                lastLoginUrl = "$scheme://$routerHost/asp/GetRandCount.asp"
-                lastLoginBody = ""
-                lastLoginCode = randMeta.code
-                lastLoginResponse = "Redirect/HTML returned instead of token:\n\n${randMeta.body.take(4000)}"
-                lastLoginTime = nowTimeStr()
-                trace.append("REJECTED GetRandCount.asp (contains window.location or HTML redirect instead of token)\n")
-                lastLoginTrace = trace.toString()
-                return Triple(
-                    false,
-                    "استجاب الراوتر بصفحة تحويل (window.location) بدل رمز الدخول من /asp/GetRandCount.asp",
-                    false
-                )
-            }
-
-            val formBody = listOf(
-                "UserName=" + URLEncoder.encode(username, "UTF-8"),
-                "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
-                "Language=english",
-                "x.X_HW_Token=" + URLEncoder.encode(randToken, "UTF-8")
-            ).joinToString("&")
-
-            val hadSidBefore = hasActiveSidCookie()
-            val postMeta = routerRequestWithMeta(endpoint, "POST", formBody, scheme, loginPagePath, 4500, 6000)
-            if (scheme == "http" && isJsSslRedirectStub(postMeta)) {
-                trace.append("POST ").append(endpoint).append(" returned SSLPort JS redirect -> switching to HTTPS\n")
-                lastLoginTrace = trace.toString()
-                throw IllegalStateException("REDIRECT_TO_HTTPS")
-            }
-            val cookieSummary = postMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
-            trace.append("POST ").append(endpoint).append(" -> ").append(postMeta.code)
-                .append(" loc=").append(postMeta.location ?: "-")
-                .append(" setCookie=[").append(cookieSummary).append("]")
-                .append(" bodyLen=").append(postMeta.body.length).append("\n")
-
-            lastLoginMethod = "POST"
-            lastLoginUrl = "$scheme://$routerHost$endpoint"
-            lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<base64:${b64Pass.length}b>&Language=english&x.X_HW_Token=${URLEncoder.encode(randToken, "UTF-8")}"
-            lastLoginCode = postMeta.code
-            lastLoginResponse = buildString {
-                append("HTTP ").append(postMeta.code)
-                if (!postMeta.location.isNullOrBlank()) append(" | Location: ").append(postMeta.location)
-                if (cookieSummary.isNotEmpty()) append("\nSet-Cookie: ").append(cookieSummary)
-                append("\n\n").append(postMeta.body.take(4000))
-            }
-            lastLoginTime = nowTimeStr()
-
-            val fromLogin = extractOntToken(postMeta.body)
-            if (fromLogin.isNotEmpty()) sessionEmbeddedToken = fromLogin
-
-            val (ok, errText, tryAlt) = evaluateLoginAttempt(postMeta, hadSidBefore)
-            if (!ok && isAnotherAdminSessionError(errText, postMeta.body, postMeta.location)) {
-                trace.append("Detected open admin session -> cleaning via logout\n")
-                trace.append(performCleanLogout(scheme))
-                try {
-                    Thread.sleep(450L)
-                } catch (_: InterruptedException) {
-                }
-                if (endpoint.contains("login.cgi", true) && !cookieJar.containsKey("Cookie")) {
-                    cookieJar["Cookie"] = "body:Language:english:id=-1"
-                }
-                val retryRand = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, loginPagePath, 3500, 5000)
-                val retryToken = retryRand.body.replace("\uFEFF", "").trim()
-                val retryBody = listOf(
-                    "UserName=" + URLEncoder.encode(username, "UTF-8"),
-                    "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
-                    "Language=english",
-                    "x.X_HW_Token=" + URLEncoder.encode(retryToken, "UTF-8")
-                ).joinToString("&")
-                val retryMeta = routerRequestWithMeta(endpoint, "POST", retryBody, scheme, loginPagePath, 4500, 6000)
-                val retryCookies = retryMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
-                trace.append("RETRY POST ").append(endpoint).append(" -> ").append(retryMeta.code)
-                    .append(" setCookie=[").append(retryCookies).append("]\n")
-                lastLoginCode = retryMeta.code
-                lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<base64:${b64Pass.length}b>&Language=english&x.X_HW_Token=${URLEncoder.encode(retryToken, "UTF-8")}"
-                lastLoginResponse = buildString {
-                    append("HTTP ").append(retryMeta.code)
-                    if (!retryMeta.location.isNullOrBlank()) append(" | Location: ").append(retryMeta.location)
-                    if (retryCookies.isNotEmpty()) append("\nSet-Cookie: ").append(retryCookies)
-                    append("\n\n").append(retryMeta.body.take(4000))
-                }
-                val retryEval = evaluateLoginAttempt(retryMeta, false)
-                return retryEval
-            }
-            return Triple(ok, errText, tryAlt)
-        }
-
-        var ok = false
+        val rootUrl = "$scheme://$routerHost/"
+        var succeeded = false
         var errText = ""
-        for ((idx, endpoint) in endpointsToTry.withIndex()) {
-            val attempt = attemptEndpoint(endpoint)
-            ok = attempt.first
-            errText = attempt.second
-            val tryAlt = attempt.third
-            if (ok || !tryAlt || idx == endpointsToTry.lastIndex) break
-            trace.append(endpoint).append(" returned non-auth rejection -> trying ").append(endpointsToTry[idx + 1]).append("\n")
+        var finalHref = rootUrl
+
+        synchronized(engineLock) {
+            for (attempt in 1..2) {
+                lastEngineJsAlert = ""
+                val loaded = loadUrlInEngineWebView(rootUrl, 550L, 8000L)
+                val loadErr = engineLastLoadError
+                trace.append("LOAD ").append(rootUrl).append(" (try ").append(attempt).append(") -> ")
+                    .append(if (loaded) "OK" else "ERR(${loadErr ?: "timeout"})")
+                    .append(" url=").append(engineCurrentUrl).append("\n")
+
+                if (!loaded && loadErr != null) {
+                    lastLoginMethod = "WEBVIEW"
+                    lastLoginUrl = rootUrl
+                    lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<webview-form>"
+                    lastLoginCode = 0
+                    lastLoginResponse = "WebView Load Error: $loadErr"
+                    lastLoginTime = nowTimeStr()
+                    lastLoginTrace = trace.toString()
+                    throw java.io.IOException(loadErr)
+                }
+
+                // Wait briefly for frames / JS login fields to render
+                var formFound = false
+                val waitFormDeadline = System.currentTimeMillis() + 2600L
+                val probeFormJs = """
+                    (function() {
+                      function scan(doc) {
+                        if (!doc) return false;
+                        var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[type="text"]');
+                        var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[name="password"], input[type="password"]');
+                        return !!(u && p);
+                      }
+                      if (scan(document)) return 'TOP';
+                      var fs = document.querySelectorAll('frame, iframe');
+                      for (var i = 0; i < fs.length; i++) {
+                        try {
+                          if (scan(fs[i].contentDocument || fs[i].contentWindow.document)) return 'FRAME_' + i;
+                        } catch (e) {}
+                      }
+                      return '';
+                    })();
+                """.trimIndent()
+                while (System.currentTimeMillis() < waitFormDeadline) {
+                    val found = evalJsInEngineWebView(probeFormJs, 1500L) ?: ""
+                    if (found.isNotEmpty()) {
+                        formFound = true
+                        trace.append("Login form detected in ").append(found).append("\n")
+                        break
+                    }
+                    // If router already landed on authenticated main frame, allow check below
+                    if (hasActiveSidCookie() ||
+                        engineCurrentUrl.contains("index.asp", true) ||
+                        engineCurrentUrl.contains("frame.asp", true) ||
+                        engineCurrentUrl.contains("mainpage.asp", true)
+                    ) {
+                        break
+                    }
+                    try { Thread.sleep(220L) } catch (_: InterruptedException) { break }
+                }
+
+                if (formFound) {
+                    val uLit = JSONObject.quote(username)
+                    val pLit = JSONObject.quote(password)
+                    val submitJs = """
+                        (function() {
+                          window.__weLoginAlert = '';
+                          function hookWin(w) {
+                            if (!w) return;
+                            try {
+                              var origAlert = w.alert;
+                              w.alert = function(m) {
+                                window.__weLoginAlert = String(m || '');
+                                try { window.top.__weLoginAlert = window.__weLoginAlert; } catch(e) {}
+                              };
+                            } catch(e) {}
+                            try {
+                              if (typeof w.AlertEx === 'function' && !w.__weHookedAlertEx) {
+                                w.__weHookedAlertEx = true;
+                                var origEx = w.AlertEx;
+                                w.AlertEx = function(m) {
+                                  window.__weLoginAlert = String(m || '');
+                                  try { window.top.__weLoginAlert = window.__weLoginAlert; } catch(e) {}
+                                  try { return origEx.apply(this, arguments); } catch(e2) {}
+                                };
+                              }
+                            } catch(e) {}
+                          }
+                          function tryInDoc(doc, win) {
+                            if (!doc || !win) return '';
+                            hookWin(win);
+                            var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[type="text"]');
+                            var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[name="password"], input[type="password"]');
+                            if (!u || !p) return '';
+                            u.focus();
+                            u.value = $uLit;
+                            try { u.dispatchEvent(new Event('input', { bubbles: true })); } catch(e) {}
+                            try { u.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
+                            p.focus();
+                            p.value = $pLit;
+                            try { p.dispatchEvent(new Event('input', { bubbles: true })); } catch(e) {}
+                            try { p.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
+                            var langSel = doc.querySelector('#Language, select[name="Language"]');
+                            if (langSel) {
+                              for (var k = 0; k < langSel.options.length; k++) {
+                                if ((langSel.options[k].value || '').toLowerCase().indexOf('english') !== -1) {
+                                  langSel.selectedIndex = k;
+                                  break;
+                                }
+                              }
+                            }
+                            var btn = doc.querySelector('#loginbutton, #btnLogin, #Submit, input[id*="login" i], button[id*="login" i], input[type="submit"], button[type="submit"], input[type="button"], button');
+                            if (btn) {
+                              btn.click();
+                              return 'CLICKED:' + (btn.id || btn.name || btn.tagName);
+                            }
+                            if (typeof win.Submit === 'function') { win.Submit(); return 'CALLED_SUBMIT'; }
+                            if (typeof win.LoginSubmit === 'function') { win.LoginSubmit(); return 'CALLED_LOGINSUBMIT'; }
+                            if (p.form && typeof p.form.submit === 'function') { p.form.submit(); return 'FORM_SUBMIT'; }
+                            return 'NO_SUBMIT_BTN';
+                          }
+                          var res = tryInDoc(document, window);
+                          if (res) return res;
+                          var fs = document.querySelectorAll('frame, iframe');
+                          for (var i = 0; i < fs.length; i++) {
+                            try {
+                              var r = tryInDoc(fs[i].contentDocument || fs[i].contentWindow.document, fs[i].contentWindow);
+                              if (r) return 'FRAME_' + i + ':' + r;
+                            } catch(e) {}
+                          }
+                          return 'NO_FORM';
+                        })();
+                    """.trimIndent()
+                    val submitRes = evalJsInEngineWebView(submitJs, 2500L) ?: "EVAL_NULL"
+                    trace.append("Injected login -> ").append(submitRes).append("\n")
+                }
+
+                // Poll for navigation to authenticated page / sid cookie / error message
+                val pollDeadline = System.currentTimeMillis() + 7500L
+                val statusJs = """
+                    (function() {
+                      function inspectDoc(doc) {
+                        var hasPass = false;
+                        var visibleErr = '';
+                        if (!doc) return { hasPass: false, visibleErr: '' };
+                        var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[type="password"]');
+                        if (p) {
+                          var st = window.getComputedStyle ? window.getComputedStyle(p) : null;
+                          if (!st || (st.display !== 'none' && st.visibility !== 'hidden')) hasPass = true;
+                        }
+                        var errs = doc.querySelectorAll('#DivErrPage, #err_info, #ErrMsg, #login_err, [id*="err" i], [class*="err" i], .error, .warn');
+                        for (var i = 0; i < errs.length; i++) {
+                          var el = errs[i];
+                          var est = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                          if (est && (est.display === 'none' || est.visibility === 'hidden')) continue;
+                          var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                          if (t && t.length >= 4 && !/UserName|PassWord|Username|Password/i.test(t)) {
+                            visibleErr = t.slice(0, 220);
+                            break;
+                          }
+                        }
+                        return { hasPass: hasPass, visibleErr: visibleErr };
+                      }
+                      var topInfo = inspectDoc(document);
+                      var hasPass = topInfo.hasPass;
+                      var visibleErr = topInfo.visibleErr;
+                      var fs = document.querySelectorAll('frame, iframe');
+                      for (var i = 0; i < fs.length; i++) {
+                        try {
+                          var fi = inspectDoc(fs[i].contentDocument || fs[i].contentWindow.document);
+                          if (fi.hasPass) hasPass = true;
+                          if (!visibleErr && fi.visibleErr) visibleErr = fi.visibleErr;
+                        } catch(e) {}
+                      }
+                      var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 500) : '';
+                      return JSON.stringify({
+                        href: window.location.href || '',
+                        title: document.title || '',
+                        hasPass: hasPass,
+                        alert: window.__weLoginAlert || '',
+                        err: visibleErr,
+                        body: bodyTxt
+                      });
+                    })();
+                """.trimIndent()
+
+                var retryAfterLogout = false
+                var lastBodySnippet = ""
+                while (System.currentTimeMillis() < pollDeadline) {
+                    try { Thread.sleep(280L) } catch (_: InterruptedException) { break }
+                    syncWebViewCookiesBack()
+                    val statusJson = evalJsInEngineWebView(statusJs, 1800L) ?: continue
+                    val obj = try { JSONObject(statusJson) } catch (_: Exception) { continue }
+                    finalHref = obj.optString("href", engineCurrentUrl.ifEmpty { rootUrl })
+                    val hasPass = obj.optBoolean("hasPass", false)
+                    val jsAlert = obj.optString("alert", "").trim()
+                    val domErr = obj.optString("err", "").trim()
+                    lastBodySnippet = obj.optString("body", "")
+                    val nativeAlert = lastEngineJsAlert.trim()
+                    val combinedAlert = nativeAlert.ifEmpty { jsAlert }
+                    val hasErrParam = finalHref.contains("err=", ignoreCase = true)
+                    val hasSid = hasActiveSidCookie()
+                    val onMainUrl = finalHref.contains("index.asp", true) ||
+                        finalHref.contains("frame.asp", true) ||
+                        finalHref.contains("mainpage.asp", true) ||
+                        finalHref.contains("CustomApp", true)
+
+                    if (combinedAlert.isNotEmpty() || domErr.isNotEmpty() || hasErrParam) {
+                        val rawErr = listOf(combinedAlert, domErr).firstOrNull { it.isNotEmpty() }
+                            ?: "رفض الراوتر تسجيل الدخول ($finalHref)"
+                        trace.append("Router login msg: ").append(rawErr).append(" (href=").append(finalHref).append(")\n")
+                        if (attempt == 1 && isAnotherAdminSessionError(rawErr, lastBodySnippet, finalHref)) {
+                            retryAfterLogout = true
+                            break
+                        }
+                        errText = rawErr
+                        break
+                    }
+
+                    if (!hasPass && (hasSid || onMainUrl)) {
+                        succeeded = true
+                        trace.append("WebView login succeeded -> href=").append(finalHref)
+                            .append(" hasSid=").append(hasSid)
+                            .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
+                        break
+                    }
+                }
+
+                if (succeeded) break
+                if (retryAfterLogout) {
+                    trace.append("Detected open admin session -> calling /logout.cgi & retrying\n")
+                    trace.append(performCleanLogout(scheme))
+                    try { Thread.sleep(450L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                if (errText.isEmpty()) {
+                    errText = if (formFound) {
+                        "لم ينتقل الراوتر للصفحة الرئيسية بعد إدخال البيانات (تأكد من اسم المستخدم وكلمة المرور)."
+                    } else {
+                        "تعذّر العثور على نموذج الدخول في صفحة الراوتر ($finalHref)."
+                    }
+                    trace.append("Timeout/no nav. href=").append(finalHref)
+                        .append(" body=").append(lastBodySnippet.take(250)).append("\n")
+                }
+                break
+            }
+
+            syncWebViewCookiesBack()
+            try { CookieManager.getInstance().flush() } catch (_: Exception) {}
         }
 
+        val cmCookies = try {
+            CookieManager.getInstance().getCookie(rootUrl)?.split(";")
+                ?.map { it.trim().substringBefore("=") }
+                ?.filter { it.isNotEmpty() }
+                ?.joinToString(", ") ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+
+        lastLoginMethod = "WEBVIEW"
+        lastLoginUrl = finalHref.ifEmpty { rootUrl }
+        lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<webview-form>&Origin=$rootUrl"
+        lastLoginCode = if (succeeded) 200 else 401
+        lastLoginResponse = buildString {
+            append("WebView ").append(if (succeeded) "LOGIN OK" else "LOGIN FAILED")
+            append("\nURL: ").append(lastLoginUrl)
+            if (cmCookies.isNotEmpty()) append("\nCookieManager keys: [").append(cmCookies).append("]")
+            if (errText.isNotEmpty()) append("\nError: ").append(errText)
+        }
+        lastLoginTime = nowTimeStr()
         lastLoginTrace = trace.toString()
-        return Triple(ok, errText, trace.toString())
+
+        return Triple(succeeded, errText, trace.toString())
     }
 
     private fun reloginSilently(): Boolean {
         if (lastPassword.isEmpty()) return false
         return try {
             performCleanLogout(routerScheme)
-            val (ok, _, _) = executeSingleLoginFlow(routerScheme, lastUsername, lastPassword)
+            val (ok, _, _) = performWebViewLogin(routerScheme, lastUsername, lastPassword)
             if (ok) {
                 try {
                     val (_, idxHtml) = routerRequest("/index.asp", "GET", null, routerScheme, "/", 3500, 5000)
@@ -1473,78 +1556,301 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setMacFilterModeInWebView(policy: String): Triple<Boolean, String, String> {
+        val expected = when (policy.lowercase()) {
+            "off" -> "off"
+            "whitelist" -> "whitelist"
+            else -> "blacklist"
+        }
+        val wlanPage = "/html/bbsp/wlanmacfilter/wlanmacfilter.asp"
+        val diag = StringBuilder()
+        var verified = false
+        var lastAlert = ""
+
+        synchronized(engineLock) {
+            lastEngineJsAlert = ""
+            val fullUrl = "$routerScheme://$routerHost$wlanPage"
+            val loaded = loadUrlInEngineWebView(fullUrl, 650L, 6500L)
+            diag.append("WV LOAD ").append(wlanPage).append(" -> ").append(if (loaded) "OK" else "ERR").append("\n")
+
+            val js = if (expected == "off") {
+                """
+                (function() {
+                  try {
+                    window.__weMacAlert = '';
+                    var origEx = window.AlertEx;
+                    window.AlertEx = function(m) { window.__weMacAlert = String(m || ''); if (typeof origEx === 'function') try { origEx.apply(this, arguments); } catch(e) {} };
+                    var chk = document.querySelector('#EnableMacFilter, input[type="checkbox"][id*="Enable" i], input[type="checkbox"][name*="Enable" i]');
+                    if (chk) {
+                      if (chk.checked) chk.click();
+                    }
+                    var applyBtn = document.querySelector('#Save_button, #btnApply, #Apply_button, input[id*="Save" i], button[id*="Save" i], input[id="btnApply"], button[id="btnApply"]');
+                    if (applyBtn && applyBtn.offsetParent !== null) {
+                      applyBtn.click();
+                      return 'OFF_CLICKED:' + (applyBtn.id || 'btn');
+                    }
+                    if (typeof SubmitForm === 'function') { SubmitForm(); return 'OFF_SUBMITFORM'; }
+                    if (typeof ChangeEnable === 'function') { ChangeEnable(); return 'OFF_CHANGEENABLE'; }
+                    return chk ? 'OFF_TOGGLED_CHK' : 'NO_ENABLE_CHK';
+                  } catch (err) {
+                    return 'JS_ERR:' + err.message;
+                  }
+                })();
+                """.trimIndent()
+            } else {
+                val targetVal = if (expected == "whitelist") "1" else "0"
+                val targetText = if (expected == "whitelist") "white" else "black"
+                """
+                (function() {
+                  try {
+                    window.__weMacAlert = '';
+                    var origEx = window.AlertEx;
+                    window.AlertEx = function(m) { window.__weMacAlert = String(m || ''); if (typeof origEx === 'function') try { origEx.apply(this, arguments); } catch(e) {} };
+                    var chk = document.querySelector('#EnableMacFilter, input[type="checkbox"][id*="Enable" i], input[type="checkbox"][name*="Enable" i]');
+                    if (chk && !chk.checked) {
+                      chk.click();
+                    }
+                    var modeSel = document.querySelector('#FilterMode, select[id*="Mode" i], select[id*="Policy" i], select[name*="Mode" i], select[name*="Policy" i]');
+                    if (modeSel) {
+                      var picked = false;
+                      for (var i = 0; i < modeSel.options.length; i++) {
+                        var opt = modeSel.options[i];
+                        if (opt.value === '$targetVal' || (opt.text || '').toLowerCase().indexOf('$targetText') !== -1) {
+                          modeSel.selectedIndex = i;
+                          modeSel.value = opt.value;
+                          picked = true;
+                          break;
+                        }
+                      }
+                      if (!picked) modeSel.value = '$targetVal';
+                      try { modeSel.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
+                      if (typeof modeSel.onchange === 'function') try { modeSel.onchange(); } catch(e) {}
+                    }
+                    var applyBtn = document.querySelector('#Save_button, #btnApply, #Apply_button, input[id*="Save" i], button[id*="Save" i], input[id="btnApply"], button[id="btnApply"]');
+                    if (applyBtn && applyBtn.offsetParent !== null) {
+                      applyBtn.click();
+                      return 'MODE_CLICKED:' + (applyBtn.id || 'btn');
+                    }
+                    if (typeof SubmitForm === 'function') { SubmitForm(); return 'MODE_SUBMITFORM'; }
+                    return modeSel ? 'MODE_CHANGED_SEL' : (chk ? 'ENABLE_ONLY' : 'NO_MODE_CTRL');
+                  } catch (err) {
+                    return 'JS_ERR:' + err.message;
+                  }
+                })();
+                """.trimIndent()
+            }
+
+            val stepRes = evalJsInEngineWebView(js, 3000L) ?: "EVAL_NULL"
+            try { Thread.sleep(950L) } catch (_: InterruptedException) {}
+            val jsAlert = evalJsInEngineWebView("window.__weMacAlert || ''", 1200L) ?: ""
+            lastAlert = lastEngineJsAlert.trim().ifEmpty { jsAlert.trim() }
+            diag.append("WV MODE(").append(expected).append(") -> ").append(stepRes)
+                .append(if (lastAlert.isNotEmpty()) " alert=[$lastAlert]" else "").append("\n")
+
+            syncWebViewCookiesBack()
+            try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+        }
+
+        val (afterCode, afterHtml) = try {
+            routerRequest(wlanPage, "GET", null, null, wlanPage)
+        } catch (_: Exception) {
+            Pair(0, "")
+        }
+        val actual = parseFilterPolicyFromHtml(afterHtml)
+        diag.append("VERIFY GET -> ").append(afterCode).append(" policy=").append(actual.ifEmpty { "unknown" }).append("\n")
+        verified = (actual == expected) || (actual.isEmpty() && lastAlert.isEmpty() && afterCode in 200..299)
+
+        val ts = nowTimeStr()
+        lastPostMethod = "WEBVIEW"
+        lastPostUrl = "$routerScheme://$routerHost$wlanPage"
+        lastPostBody = "WebView mode=$expected"
+        lastPostCode = if (verified) 200 else 400
+        lastPostResponse = diag.toString()
+        lastPostTime = ts
+        if (!verified) {
+            lastFailedMethod = lastPostMethod
+            lastFailedUrl = lastPostUrl
+            lastFailedBody = lastPostBody
+            lastFailedCode = lastPostCode
+            lastFailedResponse = lastPostResponse
+            lastFailedTime = ts
+        }
+        return Triple(verified, lastAlert, diag.toString())
+    }
+
     private fun runWlanMacFilterActionInWebView(
+        pagePath: String,
         normalizedMac: String,
         block: Boolean,
-        targetPolicy: String = "blacklist"
-    ): String {
+        targetPolicy: String = "blacklist",
+        ssidHint: String = "",
+        useDashFormat: Boolean = false
+    ): Pair<String, String> {
         val macColon = normalizedMac.uppercase().replace("-", ":")
         val macDash = macColon.replace(":", "-")
-        val js = if (block) {
-            """
-            (function() {
-              try {
-                if (typeof EnableMacFilter === 'function') { /* check */ }
-                var chk = document.querySelector('#EnableMacFilter, input[type="checkbox"][id*="Enable" i]');
-                if (chk && !chk.checked) { chk.click(); }
-                var modeSel = document.querySelector('#FilterMode, select[id*="Mode" i], select[id*="Policy" i]');
-                if (modeSel) {
-                  modeSel.value = '${if (targetPolicy == "whitelist") "1" else "0"}';
-                  if (typeof modeSel.onchange === 'function') modeSel.onchange();
-                }
-                if (typeof clickAdd === 'function') {
-                  try { clickAdd('MacFilterConfigList'); } catch(e1) {}
-                  try { clickAdd('WlanMacFilter'); } catch(e2) {}
-                }
-                var newBtn = document.querySelector('#Newbutton, input[id*="New" i], button[id*="New" i]');
-                if (newBtn) newBtn.click();
-                var macInput = document.querySelector('#SourceMACAddress, input[id*="MAC" i], input[name*="MAC" i]');
-                if (!macInput) return 'NO_MAC_INPUT';
-                macInput.value = ${JSONObject.quote(macColon)};
-                var applyBtn = document.querySelector('#btnApply_ex, #btnApply, input[id*="Apply" i], button[id*="Apply" i]');
-                if (applyBtn) {
-                  applyBtn.click();
-                  return 'CLICKED_APPLY';
-                }
-                if (typeof Submit === 'function') { Submit(); return 'CALLED_SUBMIT'; }
-                return 'NO_APPLY_BTN';
-              } catch (err) {
-                return 'JS_ERR:' + err.message;
-              }
-            })();
-            """.trimIndent()
-        } else {
-            """
-            (function() {
-              try {
-                var targetColon = ${JSONObject.quote(macColon)};
-                var targetDash = ${JSONObject.quote(macDash)};
-                var rows = document.querySelectorAll('tr');
-                var checked = 0;
-                for (var i = 0; i < rows.length; i++) {
-                  var txt = (rows[i].innerText || '').toUpperCase();
-                  if (txt.indexOf(targetColon) !== -1 || txt.indexOf(targetDash) !== -1) {
-                    var cb = rows[i].querySelector('input[type="checkbox"]');
-                    if (cb) { cb.checked = true; checked++; }
+        val targetMac = if (useDashFormat) macDash else macColon
+        var stepRes = "WEBVIEW_TIMEOUT"
+        var capturedAlert = ""
+
+        synchronized(engineLock) {
+            lastEngineJsAlert = ""
+            val fullUrl = "$routerScheme://$routerHost$pagePath"
+            val loaded = loadUrlInEngineWebView(fullUrl, 650L, 6500L)
+            if (!loaded && engineLastLoadError != null) {
+                return Pair("LOAD_ERR:${engineLastLoadError}", "")
+            }
+
+            val js = if (block) {
+                val targetVal = if (targetPolicy == "whitelist") "1" else "0"
+                """
+                (function() {
+                  try {
+                    window.__weMacAlert = '';
+                    var origEx = window.AlertEx;
+                    window.AlertEx = function(m) {
+                      window.__weMacAlert = String(m || '');
+                      if (typeof origEx === 'function') try { origEx.apply(this, arguments); } catch(e) {}
+                    };
+                    var chk = document.querySelector('#EnableMacFilter, input[type="checkbox"][id*="Enable" i]');
+                    if (chk && !chk.checked) { chk.click(); }
+                    var modeSel = document.querySelector('#FilterMode, select[id*="Mode" i], select[id*="Policy" i]');
+                    if (modeSel && modeSel.value !== '$targetVal') {
+                      modeSel.value = '$targetVal';
+                      if (typeof modeSel.onchange === 'function') try { modeSel.onchange(); } catch(e) {}
+                    }
+                    var macInput = document.querySelector('#SourceMACAddress, input[id*="MAC" i], input[name*="MAC" i]');
+                    var inputHidden = !macInput || macInput.offsetParent === null || macInput.disabled;
+                    if (inputHidden) {
+                      var newBtn = document.querySelector('#Newbutton, input[id*="New" i], button[id*="New" i]');
+                      if (newBtn) {
+                        newBtn.click();
+                      } else if (typeof clickAdd === 'function') {
+                        try { clickAdd('MacFilterConfigList'); } catch(e1) {}
+                        try { clickAdd('WlanMacFilter'); } catch(e2) {}
+                        try { clickAdd('ConfigList'); } catch(e3) {}
+                      }
+                      macInput = document.querySelector('#SourceMACAddress, input[id*="MAC" i], input[name*="MAC" i]');
+                    }
+                    if (!macInput) return 'NO_MAC_INPUT';
+                    macInput.focus();
+                    macInput.value = ${JSONObject.quote(targetMac)};
+                    try { macInput.dispatchEvent(new Event('input', { bubbles: true })); } catch(e) {}
+                    try { macInput.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
+
+                    var ssidHint = ${JSONObject.quote(ssidHint)};
+                    var ssidSel = document.querySelector('#SSIDName, select[id*="SSID" i], select[name*="SSID" i]');
+                    if (ssidSel && ssidSel.options && ssidSel.options.length > 0) {
+                      var matchedSsid = false;
+                      if (ssidHint) {
+                        for (var si = 0; si < ssidSel.options.length; si++) {
+                          if ((ssidSel.options[si].value || '').toUpperCase() === ssidHint.toUpperCase()) {
+                            ssidSel.selectedIndex = si;
+                            ssidSel.value = ssidSel.options[si].value;
+                            matchedSsid = true;
+                            break;
+                          }
+                        }
+                      }
+                      if (!matchedSsid && !ssidSel.value) {
+                        for (var sj = 0; sj < ssidSel.options.length; sj++) {
+                          if (ssidSel.options[sj].value) {
+                            ssidSel.selectedIndex = sj;
+                            ssidSel.value = ssidSel.options[sj].value;
+                            break;
+                          }
+                        }
+                      }
+                      try { ssidSel.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
+                    }
+                    var ssidChecks = document.querySelectorAll('input[type="checkbox"][id*="SSID" i], input[type="checkbox"][name*="SSID" i]');
+                    if (ssidChecks.length > 0) {
+                      var anySsidChecked = false;
+                      for (var sc = 0; sc < ssidChecks.length; sc++) {
+                        if (ssidChecks[sc].checked) anySsidChecked = true;
+                      }
+                      if (!anySsidChecked) {
+                        ssidChecks[0].click();
+                      }
+                    }
+
+                    var tplSel = document.querySelector('#TemplateID, select[id*="Template" i], select[name*="Template" i]');
+                    if (tplSel && !tplSel.value && tplSel.options && tplSel.options.length > 0) {
+                      for (var ti = 0; ti < tplSel.options.length; ti++) {
+                        if (tplSel.options[ti].value) {
+                          tplSel.selectedIndex = ti;
+                          tplSel.value = tplSel.options[ti].value;
+                          break;
+                        }
+                      }
+                    }
+
+                    var applyBtn = document.querySelector('#btnApply_ex, #btnApply, input[id*="Apply_ex" i], button[id*="Apply_ex" i], input[id*="Apply" i], button[id*="Apply" i]');
+                    if (applyBtn) {
+                      applyBtn.click();
+                      return 'CLICKED_APPLY:' + (applyBtn.id || 'btn');
+                    }
+                    if (typeof Submit === 'function') { Submit(); return 'CALLED_SUBMIT'; }
+                    if (typeof OnApplyButtonClick === 'function') { OnApplyButtonClick(); return 'CALLED_ONAPPLY'; }
+                    return 'NO_APPLY_BTN';
+                  } catch (err) {
+                    return 'JS_ERR:' + err.message;
                   }
-                }
-                if (checked === 0) return 'NO_ROW_CHECKBOX';
-                var delBtn = document.querySelector('#DeleteButton, #btnDelete_ex, input[id*="Delete" i], button[id*="Delete" i]');
-                if (delBtn) { delBtn.click(); return 'CLICKED_DELETE_' + checked; }
-                if (typeof clickRemove === 'function') { clickRemove(); return 'CALLED_CLICKREMOVE_' + checked; }
-                return 'NO_DELETE_BTN';
-              } catch (err) {
-                return 'JS_ERR:' + err.message;
-              }
-            })();
-            """.trimIndent()
+                })();
+                """.trimIndent()
+            } else {
+                """
+                (function() {
+                  try {
+                    window.__weMacAlert = '';
+                    var origEx = window.AlertEx;
+                    window.AlertEx = function(m) {
+                      window.__weMacAlert = String(m || '');
+                      if (typeof origEx === 'function') try { origEx.apply(this, arguments); } catch(e) {}
+                    };
+                    var targetColon = ${JSONObject.quote(macColon)};
+                    var targetDash = ${JSONObject.quote(macDash)};
+                    var rows = document.querySelectorAll('tr');
+                    var checked = 0;
+                    for (var i = 0; i < rows.length; i++) {
+                      var txt = (rows[i].innerText || rows[i].textContent || '').toUpperCase();
+                      if (txt.indexOf(targetColon) !== -1 || txt.indexOf(targetDash) !== -1) {
+                        var cb = rows[i].querySelector('input[type="checkbox"]');
+                        if (cb) {
+                          if (!cb.checked) cb.click();
+                          checked++;
+                        }
+                      }
+                    }
+                    if (checked === 0) return 'NO_ROW_CHECKBOX';
+                    var delBtn = document.querySelector('#DeleteButton, #btnDelete_ex, input[id*="Delete" i], button[id*="Delete" i]');
+                    if (delBtn) {
+                      delBtn.click();
+                      return 'CLICKED_DELETE_' + checked;
+                    }
+                    if (typeof clickRemove === 'function') {
+                      clickRemove();
+                      return 'CALLED_CLICKREMOVE_' + checked;
+                    }
+                    if (typeof OnDeleteButtonClick === 'function') {
+                      OnDeleteButtonClick();
+                      return 'CALLED_ONDELETE_' + checked;
+                    }
+                    return 'NO_DELETE_BTN';
+                  } catch (err) {
+                    return 'JS_ERR:' + err.message;
+                  }
+                })();
+                """.trimIndent()
+            }
+
+            stepRes = evalJsInEngineWebView(js, 3500L) ?: "EVAL_NULL"
+            try { Thread.sleep(950L) } catch (_: InterruptedException) {}
+            val jsAlert = evalJsInEngineWebView("window.__weMacAlert || ''", 1200L) ?: ""
+            capturedAlert = lastEngineJsAlert.trim().ifEmpty { jsAlert.trim() }
+            syncWebViewCookiesBack()
+            try { CookieManager.getInstance().flush() } catch (_: Exception) {}
         }
-        return runPageInEngineWebView(
-            "/html/bbsp/wlanmacfilter/wlanmacfilter.asp",
-            js,
-            700L,
-            5500L
-        ) ?: "WEBVIEW_TIMEOUT"
+        return Pair(stepRes, capturedAlert)
     }
 
     inner class AndroidRouterBridge {
@@ -1683,8 +1989,8 @@ class MainActivity : AppCompatActivity() {
                 accountPrivilegeLevel = ""
                 accountIsAdmin = true
 
-                // If a previous session cookie exists in this app, cleanly log out first
-                if (cookieJar.isNotEmpty()) {
+                // Clear any existing WebView session before authenticating with the provided credentials
+                if (cookieJar.isNotEmpty() || hasActiveSidCookie()) {
                     performCleanLogout(routerScheme)
                 }
 
@@ -1692,16 +1998,16 @@ class MainActivity : AppCompatActivity() {
                 var routerErrText = ""
                 var networkErr = ""
 
-                // Always use HTTPS first (router redirects HTTP -> https://...:443); fallback to HTTP only if HTTPS fails at socket/TLS level
+                // Load https://192.168.1.1 directly in WebView; fallback to http only if HTTPS cannot connect
                 try {
-                    val (okHttps, errHttps, _) = executeSingleLoginFlow("https", lastUsername, password)
+                    val (okHttps, errHttps, _) = performWebViewLogin("https", lastUsername, password)
                     connected = okHttps
                     routerErrText = errHttps
                 } catch (e: Exception) {
-                    val prefix = "https://${routerHost} network error (${e.message}) -> trying http\n"
+                    val prefix = "https://${routerHost} WebView error (${e.message}) -> trying http\n"
                     networkErr = e.message ?: "خطأ شبكة"
                     try {
-                        val (okHttp, errHttp, _) = executeSingleLoginFlow("http", lastUsername, password, prefix)
+                        val (okHttp, errHttp, _) = performWebViewLogin("http", lastUsername, password, prefix)
                         connected = okHttp
                         routerErrText = errHttp
                         networkErr = ""
@@ -1793,15 +2099,23 @@ class MainActivity : AppCompatActivity() {
                 val diagSummary = StringBuilder()
 
                 var redirectHits = 0
+                var reloginTried = false
                 for (path in basePaths) {
                     try {
-                        val (code, body) = routerRequest(path, "GET", null, null, "/index.asp")
+                        var (code, body) = routerRequest(path, "GET", null, null, "/index.asp")
+                        if (!reloginTried && bodyHasHuaweiError(body) == "session_expired" && reloginSilently()) {
+                            reloginTried = true
+                            diagSummary.append("Session expired -> WebView relogin ok\n")
+                            val retry = routerRequest(path, "GET", null, null, "/index.asp")
+                            code = retry.first
+                            body = retry.second
+                        }
                         if (containsWindowLocation(body)) {
                             redirectHits++
                             diagSummary.append(path).append(" -> REDIRECT (window.location)\n")
                             continue
                         }
-                        if (code in 200..299 && body.isNotBlank()) {
+                        if (code in 200..299 && body.isNotBlank() && bodyHasHuaweiError(body) != "session_expired") {
                             val item = JSONObject().apply {
                                 put("path", path)
                                 put("code", code)
@@ -1900,10 +2214,8 @@ class MainActivity : AppCompatActivity() {
                 diag.append("GET wlanmacfilter -> ").append(pageCode).append(" (").append(pageHtml.length).append("b)\n")
 
                 val formMeta = parseWlanFilterFormMeta(pageHtml)
-                diag.append("addAction=").append(formMeta.addAction).append("\n")
-                    .append("form ssids=").append(formMeta.ssidOptions.joinToString(","))
-                    .append(" tpls=").append(formMeta.templateIds.joinToString(","))
-                    .append(" params=[").append(formMeta.addParamsSummary).append("]\n")
+                diag.append("form ssids=").append(formMeta.ssidOptions.joinToString(","))
+                    .append(" tpls=").append(formMeta.templateIds.joinToString(",")).append("\n")
 
                 if (block) {
                     if (macExistsInFilterHtml(pageHtml, normalizedMac)) {
@@ -1914,179 +2226,96 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val initialPolicy = parseFilterPolicyFromHtml(pageHtml)
-                    var cachedHtml = pageHtml
                     var verified = false
                     var lastErr = ""
-                    var firstFailureRawResponse = ""
-
-                    // Step 1: Ensure MAC filter is enabled (x.WlanMacFilterRight=1) before adding
-                    if (initialPolicy == "off" || initialPolicy.isEmpty()) {
-                        val enableToken = fetchFreshToken(wlanPage, cachedHtml)
-                        if (enableToken.isNotEmpty()) {
-                            val enableBody = "x.WlanMacFilterRight=1&x.MacFilterPolicy=0&x.X_HW_Token=${URLEncoder.encode(enableToken, "UTF-8")}"
-                            val (ec, eb) = routerRequest(formMeta.setAction, "POST", enableBody, null, wlanPage)
-                            val ee = bodyHasHuaweiError(eb)
-                            diag.append("PRE-SET Right=1 -> ").append(ec).append(" err=").append(ee ?: "none").append("\n")
-                            if (ec >= 400 || ee != null) {
-                                diag.append("PRE-SET BODY: ").append(eb.trim().take(1000)).append("\n")
-                            }
-                            val (_, refHtml) = routerRequest(wlanPage, "GET", null, null, wlanPage)
-                            cachedHtml = refHtml
-                            val afterPol = parseFilterPolicyFromHtml(refHtml)
-                            if (afterPol.isNotEmpty()) lastFilterPolicy = afterPol
-                            diag.append("post-enable policy=").append(afterPol).append("\n")
-                        }
-                    }
-
-                    val macFormats = formatMacVariants(normalizedMac)
-                    val targetSsids = formMeta.ssidOptions.take(2)
-                    val tplCandidate = formMeta.templateIds.firstOrNull()
-
-                    val payloadAttempts = mutableListOf<String>()
-                    // Build mirrored payload using exact parameter order from AddSubmitParam first (if parsed)
-                    if (formMeta.addFormParams.isNotEmpty()) {
-                        for (macVal in macFormats) {
-                            for (ssidVal in targetSsids) {
-                                val mirrored = mutableListOf<String>()
-                                for ((paramKey, paramExpr) in formMeta.addFormParams) {
-                                    if (paramKey.equals("x.X_HW_Token", true)) continue
-                                    val resolvedVal = when {
-                                        paramKey.contains("MAC", true) -> macVal
-                                        paramKey.contains("SSID", true) -> ssidVal
-                                        paramKey.contains("Template", true) -> tplCandidate ?: ""
-                                        paramKey.contains("Enable", true) -> "1"
-                                        paramKey.contains("DeviceName", true) -> ""
-                                        paramExpr.trim().startsWith("'") || paramExpr.trim().startsWith("\"") ->
-                                            paramExpr.trim().trim('\'', '"')
-                                        else -> ""
-                                    }
-                                    mirrored.add("${URLEncoder.encode(paramKey, "UTF-8")}=${URLEncoder.encode(resolvedVal, "UTF-8")}")
-                                }
-                                if (mirrored.isNotEmpty()) {
-                                    payloadAttempts.add(mirrored.joinToString("&"))
-                                }
-                            }
-                        }
-                    }
-
-                    for (macVal in macFormats) {
-                        for (ssidVal in targetSsids) {
-                            val baseFields = mutableListOf(
-                                "x.SourceMACAddress=${URLEncoder.encode(macVal, "UTF-8")}",
-                                "x.SSIDName=${URLEncoder.encode(ssidVal, "UTF-8")}"
-                            )
-                            if (!tplCandidate.isNullOrEmpty()) {
-                                payloadAttempts.add(
-                                    (baseFields + "x.TemplateID=${URLEncoder.encode(tplCandidate, "UTF-8")}").joinToString("&")
-                                )
-                            }
-                            if (formMeta.hasDeviceNameField) {
-                                payloadAttempts.add(
-                                    (baseFields + "x.DeviceName=").joinToString("&")
-                                )
-                            }
-                            payloadAttempts.add(baseFields.joinToString("&"))
-                        }
-                        payloadAttempts.add("x.SourceMACAddress=${URLEncoder.encode(macVal, "UTF-8")}")
-                    }
-
-                    val distinctAttempts = payloadAttempts.distinct()
                     var addedCount = 0
-                    val triedSsidSucc = mutableSetOf<String>()
 
-                    for (baseBody in distinctAttempts) {
-                        val ssidTag = Regex("""x\.SSIDName=([^&]+)""").find(baseBody)?.groupValues?.get(1) ?: "ALL"
-                        if (ssidTag != "ALL" && triedSsidSucc.contains(ssidTag)) continue
+                    // Step 1: If MAC filter is disabled, enable it via the router's own WebView controls first
+                    if (initialPolicy == "off" || initialPolicy.isEmpty()) {
+                        val (enOk, enAlert, enDiag) = setMacFilterModeInWebView("blacklist")
+                        diag.append(enDiag)
+                        if (enOk) lastFilterPolicy = "blacklist"
+                        if (enAlert.isNotEmpty() && lastErr.isEmpty()) lastErr = enAlert
+                    }
 
-                        val candidateTokens = buildCandidateTokens(wlanPage, cachedHtml)
-                        if (candidateTokens.isEmpty()) {
-                            lastErr = "تعذّر استخراج رمز الجلسة (X_HW_Token)."
-                            diag.append("token=EMPTY\n")
-                            break
+                    val targetPolicy = if (lastFilterPolicy == "whitelist") "whitelist" else "blacklist"
+                    val targetSsids = formMeta.ssidOptions.take(2).ifEmpty { listOf("") }
+
+                    // Step 2: Execute add through wlanmacfilter.asp's own WebView UI & JS functions
+                    for (useDash in listOf(false, true)) {
+                        val fmtTag = if (useDash) "dash" else "colon"
+                        val primarySsid = targetSsids.first()
+                        val (wvStep, wvAlert) = runWlanMacFilterActionInWebView(
+                            pagePath = wlanPage,
+                            normalizedMac = normalizedMac,
+                            block = true,
+                            targetPolicy = targetPolicy,
+                            ssidHint = primarySsid,
+                            useDashFormat = useDash
+                        )
+                        diag.append("WV ADD($fmtTag, ${primarySsid.ifEmpty { "default" }}) -> ").append(wvStep)
+                            .append(if (wvAlert.isNotEmpty()) " alert=[$wvAlert]" else "").append("\n")
+
+                        if (wvAlert.isNotEmpty() && lastErr.isEmpty()) {
+                            lastErr = wvAlert
                         }
 
-                        var hitCleanSuccess = false
-                        for (tk in candidateTokens.take(2)) {
-                            val fullBody = "$baseBody&x.X_HW_Token=${URLEncoder.encode(tk, "UTF-8")}"
-                            val (postCode, postBody) = routerRequest(formMeta.addAction, "POST", fullBody, null, wlanPage)
-                            val err = bodyHasHuaweiError(postBody)
-                            diag.append("POST ").append(ssidTag).append(" (")
-                                .append(if (baseBody.contains("-")) "dash" else "colon")
-                                .append(") -> ").append(postCode)
-                                .append(if (err != null) " err=$err" else " ok")
-                                .append(" (").append(postBody.length).append("b)\n")
-
-                            if ((postCode >= 400 || err != null) && firstFailureRawResponse.isEmpty() && postBody.isNotBlank()) {
-                                firstFailureRawResponse = postBody.trim().take(1500)
-                                diag.append("--- FULL POST RESPONSE (").append(postBody.length).append("b) ---\n")
-                                    .append(firstFailureRawResponse).append("\n--- END RESPONSE ---\n")
+                        val (_, verifyHtml) = routerRequest(wlanPage, "GET", null, null, wlanPage)
+                        if (macExistsInFilterHtml(verifyHtml, normalizedMac)) {
+                            verified = true
+                            addedCount++
+                            // Also try secondary SSID (e.g. 5G SSID5) if router separates 2.4G & 5G rules
+                            if (targetSsids.size > 1) {
+                                val secSsid = targetSsids[1]
+                                val (secStep, secAlert) = runWlanMacFilterActionInWebView(
+                                    pagePath = wlanPage,
+                                    normalizedMac = normalizedMac,
+                                    block = true,
+                                    targetPolicy = targetPolicy,
+                                    ssidHint = secSsid,
+                                    useDashFormat = useDash
+                                )
+                                diag.append("WV ADD($fmtTag, $secSsid) -> ").append(secStep)
+                                    .append(if (secAlert.isNotEmpty()) " alert=[$secAlert]" else "").append("\n")
+                                if (secAlert.isEmpty()) addedCount++
                             }
-
-                            if (err == "session_expired") {
-                                lastErr = "انتهت جلسة الدخول للراوتر."
-                                break
-                            }
-                            val (_, verifyHtml) = routerRequest(wlanPage, "GET", null, null, wlanPage)
-                            cachedHtml = verifyHtml
-                            if (macExistsInFilterHtml(verifyHtml, normalizedMac)) {
-                                verified = true
-                                addedCount++
-                                if (ssidTag != "ALL") triedSsidSucc.add(ssidTag)
-                                hitCleanSuccess = true
-                                break
-                            }
-                            if (postCode in 200..399 && err == null) {
-                                hitCleanSuccess = true
-                                break
-                            }
-                        }
-                        if (lastErr.isNotEmpty()) break
-                        if (verified && (ssidTag == "ALL" || targetSsids.size <= 1 || triedSsidSucc.size >= targetSsids.size)) {
-                            break
-                        }
-                        if (!hitCleanSuccess && addedCount == 0 && diag.lines().count { it.startsWith("POST ") } >= 5) {
                             break
                         }
                     }
 
-                    // Step 2: Authentic router UI fallback inside hidden WebView using exact login session
+                    // Step 3: Wired LAN macfilter.asp fallback via WebView if WLAN failed
                     if (!verified) {
-                        val wvStep = runWlanMacFilterActionInWebView(normalizedMac, true, lastFilterPolicy)
-                        diag.append("WebView -> ").append(wvStep).append("\n")
-                        try {
-                            Thread.sleep(500L)
-                        } catch (_: InterruptedException) {
-                        }
-                        val (_, verifyHtml) = routerRequest(wlanPage, "GET", null, null, wlanPage)
-                        cachedHtml = verifyHtml
-                        if (macExistsInFilterHtml(verifyHtml, normalizedMac)) {
+                        val (lanStep, lanAlert) = runWlanMacFilterActionInWebView(
+                            pagePath = lanPage,
+                            normalizedMac = normalizedMac,
+                            block = true,
+                            targetPolicy = targetPolicy,
+                            ssidHint = "",
+                            useDashFormat = false
+                        )
+                        diag.append("WV LAN ADD -> ").append(lanStep)
+                            .append(if (lanAlert.isNotEmpty()) " alert=[$lanAlert]" else "").append("\n")
+                        val (_, vLan) = routerRequest(lanPage, "GET", null, null, lanPage)
+                        if (macExistsInFilterHtml(vLan, normalizedMac)) {
                             verified = true
                             addedCount++
                         }
                     }
 
-                    // Step 3: Wired LAN macfilter.asp fallback (verified against LAN list)
+                    val ts = nowTimeStr()
+                    lastPostMethod = "WEBVIEW"
+                    lastPostUrl = "$routerScheme://$routerHost$wlanPage"
+                    lastPostBody = "WebView block=$normalizedMac policy=$targetPolicy"
+                    lastPostCode = if (verified) 200 else 400
+                    lastPostResponse = diag.toString()
+                    lastPostTime = ts
                     if (!verified) {
-                        val (lanCode, lanHtml) = routerRequest(lanPage, "GET", null, null, "/index.asp")
-                        diag.append("GET macfilter -> ").append(lanCode).append(" (").append(lanHtml.length).append("b)\n")
-                        if (lanCode in 200..299 && lanHtml.isNotBlank()) {
-                            val token = fetchFreshToken(lanPage, lanHtml)
-                            if (token.isNotEmpty()) {
-                                val lanBody = "x.SourceMACAddress=${URLEncoder.encode(normalizedMac, "UTF-8")}&x.X_HW_Token=${URLEncoder.encode(token, "UTF-8")}"
-                                val (lc, lb) = routerRequest(
-                                    "/html/bbsp/macfilter/add.cgi?x=InternetGatewayDevice.X_HW_Security.MacFilter&RequestFile=html/bbsp/macfilter/macfilter.asp",
-                                    "POST",
-                                    lanBody,
-                                    null,
-                                    lanPage
-                                )
-                                diag.append("POST LAN -> ").append(lc).append(" err=").append(bodyHasHuaweiError(lb) ?: "none").append("\n")
-                                val (_, vLan) = routerRequest(lanPage, "GET", null, null, lanPage)
-                                if (macExistsInFilterHtml(vLan, normalizedMac)) {
-                                    verified = true
-                                }
-                            }
-                        }
+                        lastFailedMethod = lastPostMethod
+                        lastFailedUrl = lastPostUrl
+                        lastFailedBody = lastPostBody
+                        lastFailedCode = lastPostCode
+                        lastFailedResponse = lastPostResponse
+                        lastFailedTime = ts
                     }
 
                     JSONObject().apply {
@@ -2109,61 +2338,61 @@ class MainActivity : AppCompatActivity() {
                         )
                     }.toString()
                 } else {
-                    var cachedHtml = pageHtml
                     var deletedCount = 0
+                    var lastErr = ""
 
-                    for (pagePair in listOf(
-                        Pair(wlanPage, formMeta.delAction),
-                        Pair(lanPage, "/html/bbsp/macfilter/del.cgi?RequestFile=html/bbsp/macfilter/macfilter.asp")
-                    )) {
-                        val targetPage = pagePair.first
-                        val delEndpoint = pagePair.second
-                        if (targetPage == lanPage) {
-                            val (_, lh) = routerRequest(lanPage, "GET", null, null, "/index.asp")
-                            cachedHtml = lh
+                    for (targetPage in listOf(wlanPage, lanPage)) {
+                        val (checkCode, curHtml) = try {
+                            routerRequest(targetPage, "GET", null, null, "/index.asp")
+                        } catch (_: Exception) {
+                            Pair(0, "")
+                        }
+                        if (checkCode !in 200..299 || !macExistsInFilterHtml(curHtml, normalizedMac)) {
+                            continue
                         }
                         var safety = 0
-                        while (safety < 4) {
+                        while (safety < 3) {
                             safety++
-                            val domains = findFilterDomainsForMac(cachedHtml, normalizedMac)
-                            if (domains.isEmpty()) break
-                            val token = fetchFreshToken(targetPage, cachedHtml)
-                            if (token.isEmpty()) {
-                                diag.append("del token=EMPTY on ").append(targetPage).append("\n")
-                                break
-                            }
-                            val targetDomain = domains.first()
-                            val body = "${URLEncoder.encode(targetDomain, "UTF-8")}=&x.X_HW_Token=${URLEncoder.encode(token, "UTF-8")}"
-                            val (dc, db) = routerRequest(delEndpoint, "POST", body, null, targetPage)
-                            diag.append("DEL ").append(targetDomain.takeLast(12)).append(" -> ").append(dc)
-                                .append(" err=").append(bodyHasHuaweiError(db) ?: "none").append("\n")
+                            val (wvDel, wvAlert) = runWlanMacFilterActionInWebView(
+                                pagePath = targetPage,
+                                normalizedMac = normalizedMac,
+                                block = false,
+                                targetPolicy = lastFilterPolicy
+                            )
+                            diag.append("WV DEL ").append(targetPage.substringAfterLast('/')).append(" -> ").append(wvDel)
+                                .append(if (wvAlert.isNotEmpty()) " alert=[$wvAlert]" else "").append("\n")
+                            if (wvAlert.isNotEmpty() && lastErr.isEmpty()) lastErr = wvAlert
+
                             val (_, afterHtml) = routerRequest(targetPage, "GET", null, null, targetPage)
-                            cachedHtml = afterHtml
-                            if (!macExistsInFilterHtml(afterHtml, normalizedMac) || findFilterDomainsForMac(afterHtml, normalizedMac).size < domains.size) {
+                            if (!macExistsInFilterHtml(afterHtml, normalizedMac)) {
                                 deletedCount++
-                            } else {
                                 break
                             }
+                            if (wvDel.startsWith("NO_")) break
                         }
                     }
 
-                    var stillPresent = macExistsInFilterHtml(
+                    val stillPresent = macExistsInFilterHtml(
                         routerRequest(wlanPage, "GET", null, null, wlanPage).second,
                         normalizedMac
                     )
-                    if (stillPresent) {
-                        val wvDel = runWlanMacFilterActionInWebView(normalizedMac, false, lastFilterPolicy)
-                        diag.append("WebView DEL -> ").append(wvDel).append("\n")
-                        try {
-                            Thread.sleep(500L)
-                        } catch (_: InterruptedException) {
-                        }
-                        val afterWv = routerRequest(wlanPage, "GET", null, null, wlanPage).second
-                        stillPresent = macExistsInFilterHtml(afterWv, normalizedMac)
-                        if (!stillPresent) deletedCount++
-                    }
-
                     val ok = !stillPresent && (deletedCount > 0 || !macExistsInFilterHtml(pageHtml, normalizedMac))
+
+                    val ts = nowTimeStr()
+                    lastPostMethod = "WEBVIEW"
+                    lastPostUrl = "$routerScheme://$routerHost$wlanPage"
+                    lastPostBody = "WebView unblock=$normalizedMac"
+                    lastPostCode = if (ok) 200 else 400
+                    lastPostResponse = diag.toString()
+                    lastPostTime = ts
+                    if (!ok) {
+                        lastFailedMethod = lastPostMethod
+                        lastFailedUrl = lastPostUrl
+                        lastFailedBody = lastPostBody
+                        lastFailedCode = lastPostCode
+                        lastFailedResponse = lastPostResponse
+                        lastFailedTime = ts
+                    }
 
                     JSONObject().apply {
                         put("ok", ok)
@@ -2171,7 +2400,7 @@ class MainActivity : AppCompatActivity() {
                         put(
                             "message",
                             if (ok) "تم حذف $normalizedMac من قائمة الراوتر بنجاح!"
-                            else "تعذّر حذف القاعدة تلقائياً من الراوتر. افتح «الراوتر ← حظر MAC»."
+                            else lastErr.ifEmpty { "تعذّر حذف القاعدة تلقائياً من الراوتر. افتح «الراوتر ← حظر MAC»." }
                         )
                     }.toString()
                 }
@@ -2190,72 +2419,25 @@ class MainActivity : AppCompatActivity() {
                 val normalized = policy.lowercase()
                 val isOff = normalized == "off"
                 val isWhitelist = normalized == "whitelist"
-                val wlanPage = "/html/bbsp/wlanmacfilter/wlanmacfilter.asp"
-                var (_, pageHtml) = routerRequest(wlanPage, "GET", null, null, "/index.asp")
-                if (bodyHasHuaweiError(pageHtml) == "session_expired" && reloginSilently()) {
-                    pageHtml = routerRequest(wlanPage, "GET", null, null, "/index.asp").second
-                }
-                val formMeta = parseWlanFilterFormMeta(pageHtml)
                 val expected = when {
                     isOff -> "off"
                     isWhitelist -> "whitelist"
                     else -> "blacklist"
                 }
 
-                val bodies = if (isOff) {
-                    listOf("x.WlanMacFilterRight=0")
-                } else {
-                    val p = if (isWhitelist) "1" else "0"
-                    listOf(
-                        "x.WlanMacFilterRight=1&x.MacFilterPolicy=$p",
-                        "x.WlanMacFilterRight=1&x.WlanMacFilterPolicy=$p"
-                    )
+                val wlanPage = "/html/bbsp/wlanmacfilter/wlanmacfilter.asp"
+                val (_, pageHtml) = routerRequest(wlanPage, "GET", null, null, "/index.asp")
+                if (bodyHasHuaweiError(pageHtml) == "session_expired") {
+                    reloginSilently()
                 }
 
-                var cachedHtml = pageHtml
-                var verified = false
-                var lastCode = 0
-                val diag = StringBuilder()
-
-                for (baseBody in bodies) {
-                    val token = fetchFreshToken(wlanPage, cachedHtml)
-                    if (token.isEmpty()) {
-                        return JSONObject().apply {
-                            put("ok", false)
-                            put(
-                                "message",
-                                "تعذّر استخراج رمز X_HW_Token لتغيير الوضع. افتح «صفحة الراوتر ← حظر MAC»."
-                            )
-                        }.toString()
-                    }
-                    val fullBody = "$baseBody&x.X_HW_Token=${URLEncoder.encode(token, "UTF-8")}"
-                    val (code, resp) = routerRequest(
-                        formMeta.setAction,
-                        "POST",
-                        fullBody,
-                        null,
-                        wlanPage
-                    )
-                    lastCode = code
-                    diag.append("SET ").append(baseBody).append(" -> ").append(code)
-                        .append(" err=").append(bodyHasHuaweiError(resp) ?: "none").append("\n")
-
-                    val (_, afterHtml) = routerRequest(wlanPage, "GET", null, null, wlanPage)
-                    cachedHtml = afterHtml
-                    val actual = parseFilterPolicyFromHtml(afterHtml)
-                    diag.append("verified=").append(actual).append("\n")
-                    if (actual == expected || (actual.isEmpty() && code in 200..399 && bodyHasHuaweiError(resp) == null)) {
-                        verified = true
-                        break
-                    }
-                }
-
+                val (verified, alertMsg, diag) = setMacFilterModeInWebView(expected)
                 if (verified) {
                     lastFilterPolicy = expected
                 }
                 JSONObject().apply {
                     put("ok", verified)
-                    put("diag", diag.toString())
+                    put("diag", diag)
                     put(
                         "message",
                         if (verified) {
@@ -2265,7 +2447,9 @@ class MainActivity : AppCompatActivity() {
                                 else -> "تم تفعيل وضع القائمة السوداء (Blacklist) على الراوتر."
                             }
                         } else {
-                            "لم يؤكد الراوتر تغيير وضع القائمة (كود $lastCode). يمكنك تغييره من «صفحة الراوتر ← حظر MAC»."
+                            alertMsg.ifEmpty {
+                                "لم يؤكد الراوتر تغيير وضع القائمة. يمكنك تغييره من «صفحة الراوتر ← حظر MAC»."
+                            }
                         }
                     )
                 }.toString()

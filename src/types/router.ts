@@ -86,7 +86,7 @@ export interface CommandLogEntry {
   id: string;
   timestamp: string;
   action: string;
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'WEBVIEW';
   url: string;
   body?: string;
   statusNote: string;
