@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="we_plum">#5B2D90</color>
+    <color name="we_plum_dark">#4A2277</color>
+    <color name="canvas">#F5F7FA</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="ink">#0F172A</color>
+    <color name="muted">#475569</color>
+    <color name="line">#E2E8F0</color>
+</resources>

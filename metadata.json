@@ -1,0 +1,6 @@
+{
+  "name": "مدير راوتر WE — DN8245V-56",
+  "description": "تطبيق عربي بسيط لإدارة راوتر Huawei DN8245V-56 الخاص بشركة WE من على نفس شبكة الواي فاي، مع توضيح صريح للخصائص المدعومة ومسارات الـ API وصفحة راوتر مدمجة كحل بديل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

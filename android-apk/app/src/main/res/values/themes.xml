@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.WERouter" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/we_plum</item>
+        <item name="colorPrimaryDark">@color/we_plum_dark</item>
+        <item name="colorAccent">@color/we_plum</item>
+        <item name="android:windowBackground">@color/canvas</item>
+    </style>
+</resources>
