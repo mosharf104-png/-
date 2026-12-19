@@ -29,11 +29,35 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Generate release keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/release.jks" \
+            -alias werouter \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass werouter1234 \
+            -keypass werouter1234 \
+            -dname "CN=WE Router Manager, O=Local, C=EG"
+
+      - name: Build Signed Release APK (v1 + v2 + v3)
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.jks
+          KEYSTORE_PASS: werouter1234
+          KEY_ALIAS: werouter
+          KEY_PASS: werouter1234
+        run: gradle assembleRelease --no-daemon
+
+      - name: Verify APK signature and manifest
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS_DIR="$(ls "$SDK_DIR/build-tools" | sort -V | tail -n 1)"
+          "$SDK_DIR/build-tools/$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+          "$SDK_DIR/build-tools/$BUILD_TOOLS_DIR/aapt2" dump badging app/build/outputs/apk/release/app-release.apk | head -n 20
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: we-router-dn8245v-apk
-          path: android-apk/app/build/outputs/apk/debug/app-debug.apk
+          name: we-router-dn8245v-release-apk
+          path: android-apk/app/build/outputs/apk/release/app-release.apk

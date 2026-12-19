@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -119,6 +120,41 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val safeHost = JSONObject.quote(currentHost)
+                        .removeSurrounding("\"")
+                        .replace("<", "&lt;")
+                        .replace(">", "&gt;")
+                    val html = """
+                        <!doctype html>
+                        <html lang="ar" dir="rtl">
+                        <head>
+                          <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                          <style>
+                            body{font-family:sans-serif;background:#F5F7FA;color:#0F172A;padding:28px;line-height:1.8;text-align:center}
+                            .box{background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:24px;max-width:420px;margin:40px auto}
+                            h2{font-size:18px;margin:0 0 8px;color:#5B2D90}
+                            p{font-size:14px;color:#475569;margin:0}
+                          </style>
+                        </head>
+                        <body>
+                          <div class="box">
+                            <h2>تعذّر الوصول إلى الراوتر ($safeHost)</h2>
+                            <p>تأكد إن الموبايل متصل بنفس شبكة الواي فاي بتاعة راوتر WE (مش باقة الموبايل)، وبعدين اضغط زر «تحديث» فوق.</p>
+                          </div>
+                        </body>
+                        </html>
+                    """.trimIndent()
+                    view?.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val user = inputUser.text.toString().trim()
@@ -133,11 +169,18 @@ class MainActivity : AppCompatActivity() {
                           if (u && p) {
                             u.value = $safeUser;
                             p.value = $safePass;
+                            u.dispatchEvent(new Event('input', { bubbles: true }));
+                            p.dispatchEvent(new Event('input', { bubbles: true }));
+                            return true;
                           }
+                          return false;
                         })();
                     """.trimIndent()
-                    view?.evaluateJavascript(script, null)
-                    autoFilledOnce = true
+                    view?.evaluateJavascript(script) { result ->
+                        if (result == "true") {
+                            autoFilledOnce = true
+                        }
+                    }
                 }
             }
         }
