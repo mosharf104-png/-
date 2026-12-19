@@ -532,7 +532,7 @@ class MainActivity : AppCompatActivity() {
                     val addr = route.gateway
                     val gwStr = addr?.hostAddress
                     if (!gwStr.isNullOrBlank() && gwStr.split(".").size == 4 && !gwStr.startsWith("0.")) {
-                        gatewayIp = gwStr
+                        gatewayIp = gwStr.toString()
                     }
                 }
             } else {
@@ -545,7 +545,7 @@ class MainActivity : AppCompatActivity() {
                             val addr = route.gateway
                             val gwStr = addr?.hostAddress
                             if (!gwStr.isNullOrBlank() && gwStr.split(".").size == 4 && !gwStr.startsWith("0.")) {
-                                gatewayIp = gwStr
+                                gatewayIp = gwStr.toString()
                             }
                         }
                     }
