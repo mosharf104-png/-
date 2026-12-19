@@ -1,6 +1,10 @@
 package com.werouter.dn8245v
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
@@ -1425,6 +1429,9 @@ class MainActivity : AppCompatActivity() {
         var succeeded = false
         var errText = ""
         var finalHref = rootUrl
+        var loginFormFound = false
+        var verificationRequired = false
+        var submitTargetMissing = false
 
         synchronized(engineLock) {
             for (attempt in 1..2) {
@@ -1462,45 +1469,81 @@ class MainActivity : AppCompatActivity() {
                     throw java.io.IOException(reason)
                 }
 
-                // Wait briefly for frames / JS login fields to render
+                // Let the router finish rendering its form and any same-origin frames.
                 var formFound = false
-                val waitFormDeadline = System.currentTimeMillis() + 3000L
+                val waitFormDeadline = System.currentTimeMillis() + 8000L
                 val probeFormJs = """
                     (function() {
-                      function scan(doc) {
-                        if (!doc) return false;
-                        var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[id*="user" i], input[type="text"]');
-                        var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[name="password"], input[type="password"]');
-                        return !!(u && p);
+                      function visible(el, win) {
+                        if (!el || el.disabled || el.type === 'hidden') return false;
+                        var style = win.getComputedStyle ? win.getComputedStyle(el) : null;
+                        return (!style || (style.display !== 'none' && style.visibility !== 'hidden')) &&
+                          el.getClientRects().length > 0;
                       }
-                      if (scan(document)) return 'TOP';
-                      var fs = document.querySelectorAll('frame, iframe');
-                      for (var i = 0; i < fs.length; i++) {
+                      function metadata(el) {
+                        var label = '';
                         try {
-                          if (scan(fs[i].contentDocument || fs[i].contentWindow.document)) return 'FRAME_' + i;
-                        } catch (e) {}
+                          label = Array.prototype.map.call(el.labels || [], function(x) {
+                            return x.innerText || x.textContent || '';
+                          }).join(' ');
+                        } catch(e) {}
+                        return [el.id, el.name, el.placeholder, el.autocomplete, el.getAttribute('aria-label'), label]
+                          .join(' ').toLowerCase();
                       }
-                      for (var j = 0; j < window.frames.length; j++) {
+                      function findForm(doc, win) {
+                        var passwords = Array.prototype.filter.call(doc.querySelectorAll('input[type="password"]'), function(el) {
+                          return visible(el, win);
+                        });
+                        for (var p = 0; p < passwords.length; p++) {
+                          var form = passwords[p].form;
+                          var inputs = form ? form.querySelectorAll('input') : doc.querySelectorAll('input');
+                          var users = Array.prototype.filter.call(inputs, function(el) {
+                            var type = (el.type || 'text').toLowerCase();
+                            return visible(el, win) && ['text', 'email', 'tel'].indexOf(type) !== -1 &&
+                              !/(captcha|verify|verification|otp|totp|token|security.?code|auth.?code|check.?code|sms.?code)/i.test(metadata(el));
+                          });
+                          function score(el) {
+                            var text = metadata(el);
+                            var value = 0;
+                            if (el.id === 'txt_Username' || el.name === 'UserName') value += 100;
+                            if (/(user.?name|user.?id|account|login|email|identifier)/i.test(text)) value += 30;
+                            return value;
+                          }
+                          users.sort(function(a, b) { return score(b) - score(a); });
+                          if (users.length > 1 && (score(users[0]) === 0 || score(users[0]) === score(users[1]))) continue;
+                          if (users.length) return true;
+                        }
+                        return false;
+                      }
+                      function scan(win, path, depth) {
+                        if (!win || depth > 5) return '';
                         try {
-                          if (scan(window.frames[j].document)) return 'WFRAME_' + j;
-                        } catch (e) {}
+                          var doc = win.document;
+                          if (doc && doc.readyState !== 'loading' && findForm(doc, win)) return path;
+                          var frames = doc ? doc.querySelectorAll('frame, iframe') : [];
+                          for (var i = 0; i < frames.length; i++) {
+                            try {
+                              var child = frames[i].contentWindow;
+                              var found = scan(child, path + '/FRAME_' + i, depth + 1);
+                              if (found) return found;
+                            } catch(e) {}
+                          }
+                        } catch(e) {}
+                        return '';
                       }
-                      return '';
+                      return scan(window, 'TOP', 0);
                     })();
                 """.trimIndent()
                 while (System.currentTimeMillis() < waitFormDeadline) {
                     val found = evalJsInEngineWebView(probeFormJs, 1500L) ?: ""
                     if (found.isNotEmpty()) {
                         formFound = true
+                        loginFormFound = true
                         trace.append("Login form detected in ").append(found).append("\n")
                         break
                     }
-                    // If router already landed on authenticated main frame, allow check below
-                    if (hasActiveSidCookie() ||
-                        engineCurrentUrl.contains("index.asp", true) ||
-                        engineCurrentUrl.contains("frame.asp", true) ||
-                        engineCurrentUrl.contains("mainpage.asp", true)
-                    ) {
+                    // A valid session cookie means the router has already restored an authenticated session.
+                    if (hasActiveSidCookie()) {
                         break
                     }
                     try { Thread.sleep(220L) } catch (_: InterruptedException) { break }
@@ -1515,7 +1558,6 @@ class MainActivity : AppCompatActivity() {
                           function hookWin(w) {
                             if (!w) return;
                             try {
-                              var origAlert = w.alert;
                               w.alert = function(m) {
                                 window.__weLoginAlert = String(m || '');
                                 try { window.top.__weLoginAlert = window.__weLoginAlert; } catch(e) {}
@@ -1533,78 +1575,206 @@ class MainActivity : AppCompatActivity() {
                               }
                             } catch(e) {}
                           }
-                          function tryInDoc(doc, win) {
-                            if (!doc || !win) return '';
+                          function visible(el, win) {
+                            if (!el || el.disabled || el.type === 'hidden') return false;
+                            var style = win.getComputedStyle ? win.getComputedStyle(el) : null;
+                            return (!style || (style.display !== 'none' && style.visibility !== 'hidden')) &&
+                              el.getClientRects().length > 0;
+                          }
+                          function metadata(el) {
+                            var label = '';
+                            try {
+                              label = Array.prototype.map.call(el.labels || [], function(x) {
+                                return x.innerText || x.textContent || '';
+                              }).join(' ');
+                            } catch(e) {}
+                            return [el.id, el.name, el.placeholder, el.autocomplete, el.getAttribute('aria-label'), label]
+                              .join(' ').toLowerCase();
+                          }
+                          function findLogin(doc, win) {
+                            if (!doc || !win) return null;
                             hookWin(win);
-                            var u = doc.querySelector('#txt_Username, input[name="UserName"], input[name="username"], input[type="text"]');
-                            var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[name="password"], input[type="password"]');
-                            if (!u || !p) return '';
-                            u.focus();
-                            u.value = $uLit;
-                            try { u.dispatchEvent(new Event('input', { bubbles: true })); } catch(e) {}
-                            try { u.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
-                            p.focus();
-                            p.value = $pLit;
-                            try { p.dispatchEvent(new Event('input', { bubbles: true })); } catch(e) {}
-                            try { p.dispatchEvent(new Event('change', { bubbles: true })); } catch(e) {}
-                            var langSel = doc.querySelector('#Language, select[name="Language"]');
-                            if (langSel) {
-                              for (var k = 0; k < langSel.options.length; k++) {
-                                if ((langSel.options[k].value || '').toLowerCase().indexOf('english') !== -1) {
-                                  langSel.selectedIndex = k;
-                                  break;
-                                }
+                            var passwords = Array.prototype.filter.call(doc.querySelectorAll('input[type="password"]'), function(el) {
+                              return visible(el, win);
+                            });
+                            var u = null;
+                            var p = null;
+                            var form = null;
+                            for (var i = 0; i < passwords.length; i++) {
+                              var candidateForm = passwords[i].form;
+                              var inputs = candidateForm ? candidateForm.querySelectorAll('input') : doc.querySelectorAll('input');
+                              var candidates = Array.prototype.filter.call(inputs, function(el) {
+                                var type = (el.type || 'text').toLowerCase();
+                                return visible(el, win) && ['text', 'email', 'tel'].indexOf(type) !== -1 &&
+                                    !/(captcha|verify|verification|otp|totp|token|security.?code|auth.?code|check.?code|sms.?code)/i.test(metadata(el));
+                              });
+                              if (!candidates.length) continue;
+                              function userScore(el) {
+                                var text = metadata(el);
+                                var score = 0;
+                                if (el.id === 'txt_Username' || el.name === 'UserName') score += 100;
+                                if (/(user.?name|user.?id|account|login|email|identifier)/i.test(text)) score += 30;
+                                return score;
+                              }
+                              candidates.sort(function(a, b) { return userScore(b) - userScore(a); });
+                              if (candidates.length > 1 &&
+                                  (userScore(candidates[0]) === 0 || userScore(candidates[0]) === userScore(candidates[1]))) {
+                                continue;
+                              }
+                              u = candidates[0];
+                              p = passwords[i];
+                              form = candidateForm;
+                              break;
+                            }
+                            if (!u || !p) return null;
+                            var allFields = form ? form.querySelectorAll('input, textarea, select') : doc.querySelectorAll('input, textarea, select');
+                            for (var c = 0; c < allFields.length; c++) {
+                              var field = allFields[c];
+                              if (!visible(field, win)) continue;
+                              if (/(captcha|verification|verify.?code|one.?time.?password|otp|totp|two.?factor|security.?code|auth.?code|check.?code|sms.?code)/i.test(metadata(field))) {
+                                return { challenge: true };
+                              }
+                              if (field !== u && field !== p && field.tagName === 'INPUT' &&
+                                  ['text', 'email', 'tel'].indexOf((field.type || 'text').toLowerCase()) !== -1) {
+                                return { challenge: true };
                               }
                             }
-                            var btn = doc.querySelector('#loginbutton, #btnLogin, #Submit, input[id*="login" i], button[id*="login" i], input[type="submit"], button[type="submit"], input[type="button"], button');
-                            if (btn) {
-                              btn.click();
-                              return 'CLICKED:' + (btn.id || btn.name || btn.tagName);
+                            var challengeImage = doc.querySelector('img[src*="captcha" i], img[alt*="captcha" i]');
+                            if (challengeImage && visible(challengeImage, win)) return { challenge: true };
+                            return { user: u, pass: p, form: form, win: win, doc: doc };
+                          }
+                          function scan(win, path, depth) {
+                            if (!win || depth > 5) return null;
+                            try {
+                              var doc = win.document;
+                              var match = findLogin(doc, win);
+                              if (match) {
+                                match.path = path;
+                                return match;
+                              }
+                              var frames = doc ? doc.querySelectorAll('frame, iframe') : [];
+                              for (var i = 0; i < frames.length; i++) {
+                                try {
+                                  var found = scan(frames[i].contentWindow, path + '/FRAME_' + i, depth + 1);
+                                  if (found) return found;
+                                } catch(e) {}
+                              }
+                            } catch(e) {}
+                            return null;
+                          }
+                          var match = scan(window, 'TOP', 0);
+                          if (!match) return 'NO_FORM';
+                          if (match.challenge) return 'CHALLENGE_REQUIRED';
+                          var doc = match.doc;
+                          var win = match.win;
+                          var u = match.user;
+                          var p = match.pass;
+                          var form = match.form;
+                          function setValue(el, value) {
+                            var proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+                            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+                            if (setter && setter.set) setter.set.call(el, value);
+                            else el.value = value;
+                            el.dispatchEvent(new win.Event('input', { bubbles: true }));
+                            el.dispatchEvent(new win.Event('change', { bubbles: true }));
+                          }
+                          u.focus();
+                          setValue(u, $uLit);
+                          p.focus();
+                          setValue(p, $pLit);
+                          var langSel = doc.querySelector('#Language, select[name="Language"]');
+                          if (langSel) {
+                            for (var k = 0; k < langSel.options.length; k++) {
+                              if ((langSel.options[k].value || '').toLowerCase().indexOf('english') !== -1) {
+                                langSel.selectedIndex = k;
+                                langSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+                                break;
+                              }
                             }
-                            if (typeof win.Submit === 'function') { win.Submit(); return 'CALLED_SUBMIT'; }
-                            if (typeof win.LoginSubmit === 'function') { win.LoginSubmit(); return 'CALLED_LOGINSUBMIT'; }
-                            if (p.form && typeof p.form.submit === 'function') { p.form.submit(); return 'FORM_SUBMIT'; }
-                            return 'NO_SUBMIT_BTN';
                           }
-                          var res = tryInDoc(document, window);
-                          if (res) return res;
-                          var fs = document.querySelectorAll('frame, iframe');
-                          for (var i = 0; i < fs.length; i++) {
-                            try {
-                              var r = tryInDoc(fs[i].contentDocument || fs[i].contentWindow.document, fs[i].contentWindow);
-                              if (r) return 'FRAME_' + i + ':' + r;
-                            } catch(e) {}
+                          var buttons = (form || doc).querySelectorAll('button, input[type="submit"], input[type="button"], input[type="image"]');
+                          var explicitLoginWords = /(log.?in|sign.?in|auth|登录|登入|دخول|تسجيل الدخول)/i;
+                          var submitWords = /(submit|continue)/i;
+                          var preferred = null;
+                          var preferredScore = 0;
+                          var preferredIsTied = false;
+                          var submitters = [];
+                          for (var b = 0; b < buttons.length; b++) {
+                            var btn = buttons[b];
+                            if (!visible(btn, win)) continue;
+                            var text = [btn.id, btn.name, btn.value, btn.title, btn.getAttribute('aria-label'), btn.innerText, btn.textContent, btn.getAttribute('onclick')].join(' ');
+                            var score = explicitLoginWords.test(text) ? 100 : (form && submitWords.test(text) ? 50 : 0);
+                            if (score > preferredScore) {
+                              preferred = btn;
+                              preferredScore = score;
+                              preferredIsTied = false;
+                            } else if (score && score === preferredScore) {
+                              preferredIsTied = true;
+                            }
+                            if (form && (btn.type === 'submit' || btn.type === 'image')) submitters.push(btn);
                           }
-                          for (var j = 0; j < window.frames.length; j++) {
-                            try {
-                              var r2 = tryInDoc(window.frames[j].document, window.frames[j]);
-                              if (r2) return 'WFRAME_' + j + ':' + r2;
-                            } catch(e) {}
+                          var target = (!preferredIsTied && preferred) || (submitters.length === 1 ? submitters[0] : null);
+                          if (target) {
+                            target.click();
+                            return 'SUBMITTED:' + match.path + ':' + (target.id || target.name || target.tagName);
                           }
-                          return 'NO_FORM';
+                          if (typeof win.LoginSubmit === 'function') { win.LoginSubmit(); return 'SUBMITTED:LoginSubmit'; }
+                          if (typeof win.Submit === 'function') { win.Submit(); return 'SUBMITTED:Submit'; }
+                          if (form && submitters.length === 0 && typeof form.requestSubmit === 'function') {
+                            form.requestSubmit();
+                            return 'SUBMITTED:requestSubmit';
+                          }
+                          if (form && submitters.length === 0 && typeof form.submit === 'function') {
+                            form.submit();
+                            return 'SUBMITTED:form.submit';
+                          }
+                          return 'NO_SAFE_SUBMIT_TARGET';
                         })();
                     """.trimIndent()
                     val submitRes = evalJsInEngineWebView(submitJs, 2500L) ?: "EVAL_NULL"
                     trace.append("Injected login -> ").append(submitRes).append("\n")
+                    if (submitRes == "CHALLENGE_REQUIRED") {
+                        verificationRequired = true
+                        errText = "تتطلب صفحة الراوتر رمز تحقق أو خطوة مصادقة إضافية. افتح صفحة الراوتر وأكملها يدويًا."
+                        trace.append("Additional verification is present; automatic submit stopped.\n")
+                    } else if (!submitRes.startsWith("SUBMITTED:")) {
+                        submitTargetMissing = true
+                        trace.append("No unambiguous login submit control was found; automatic submit stopped.\n")
+                    }
                 }
 
                 // Poll for navigation to authenticated page / sid cookie / error message
                 val pollDeadline = System.currentTimeMillis() + 7500L
                 val statusJs = """
                     (function() {
-                      function inspectDoc(doc) {
+                      function inspectDoc(doc, win) {
                         var hasPass = false;
                         var visibleErr = '';
-                        if (!doc) return { hasPass: false, visibleErr: '' };
-                        var p = doc.querySelector('#txt_Password, input[name="PassWord"], input[type="password"]');
-                        if (p) {
-                          var st = window.getComputedStyle ? window.getComputedStyle(p) : null;
-                          if (!st || (st.display !== 'none' && st.visibility !== 'hidden')) hasPass = true;
+                        var challenge = false;
+                        if (!doc || !win) return { hasPass: false, visibleErr: '', challenge: false };
+                        function visible(el) {
+                          if (!el || el.type === 'hidden') return false;
+                          var st = win.getComputedStyle ? win.getComputedStyle(el) : null;
+                          return !st || (st.display !== 'none' && st.visibility !== 'hidden');
+                        }
+                        var fields = doc.querySelectorAll('input, textarea');
+                        for (var f = 0; f < fields.length; f++) {
+                          var field = fields[f];
+                          if (!visible(field)) continue;
+                          var meta = [field.id, field.name, field.placeholder, field.autocomplete, field.getAttribute('aria-label')].join(' ');
+                          if (field.type === 'password') hasPass = true;
+                          if (/(captcha|verification|verify.?code|one.?time.?password|otp|totp|two.?factor|security.?code|auth.?code|check.?code|sms.?code)/i.test(meta)) {
+                            challenge = true;
+                          }
+                        }
+                        var bodyText = doc.body ? (doc.body.innerText || doc.body.textContent || '') : '';
+                        if (!hasPass && /(captcha|verification code|one.?time.?password|security code|رمز التحقق|كود التحقق|رمز التأكيد)/i.test(bodyText)) {
+                          challenge = true;
                         }
                         var errs = doc.querySelectorAll('#DivErrPage, #err_info, #ErrMsg, #login_err, [id*="err" i], [class*="err" i], .error, .warn');
                         for (var i = 0; i < errs.length; i++) {
                           var el = errs[i];
-                          var est = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                          var est = win.getComputedStyle ? win.getComputedStyle(el) : null;
                           if (est && (est.display === 'none' || est.visibility === 'hidden')) continue;
                           var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
                           if (t && t.length >= 4 && !/UserName|PassWord|Username|Password/i.test(t)) {
@@ -1612,24 +1782,37 @@ class MainActivity : AppCompatActivity() {
                             break;
                           }
                         }
-                        return { hasPass: hasPass, visibleErr: visibleErr };
+                        var images = doc.querySelectorAll('img');
+                        for (var im = 0; im < images.length; im++) {
+                          var imageMeta = [images[im].src, images[im].alt].join(' ');
+                          if (visible(images[im]) && /captcha/i.test(imageMeta)) challenge = true;
+                        }
+                        return { hasPass: hasPass, visibleErr: visibleErr, challenge: challenge };
                       }
-                      var topInfo = inspectDoc(document);
-                      var hasPass = topInfo.hasPass;
-                      var visibleErr = topInfo.visibleErr;
-                      var fs = document.querySelectorAll('frame, iframe');
-                      for (var i = 0; i < fs.length; i++) {
+                      var hasPass = false;
+                      var visibleErr = '';
+                      var challenge = false;
+                      function scan(win, depth) {
+                        if (!win || depth > 5) return;
                         try {
-                          var fi = inspectDoc(fs[i].contentDocument || fs[i].contentWindow.document);
-                          if (fi.hasPass) hasPass = true;
-                          if (!visibleErr && fi.visibleErr) visibleErr = fi.visibleErr;
+                          var doc = win.document;
+                          var info = inspectDoc(doc, win);
+                          if (info.hasPass) hasPass = true;
+                          if (!visibleErr && info.visibleErr) visibleErr = info.visibleErr;
+                          if (info.challenge) challenge = true;
+                          var frames = doc.querySelectorAll('frame, iframe');
+                          for (var i = 0; i < frames.length; i++) {
+                            try { scan(frames[i].contentWindow, depth + 1); } catch(e) {}
+                          }
                         } catch(e) {}
                       }
+                      scan(window, 0);
                       var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 500) : '';
                       return JSON.stringify({
                         href: window.location.href || '',
                         title: document.title || '',
                         hasPass: hasPass,
+                        challenge: challenge,
                         alert: window.__weLoginAlert || '',
                         err: visibleErr,
                         body: bodyTxt
@@ -1639,13 +1822,19 @@ class MainActivity : AppCompatActivity() {
 
                 var retryAfterLogout = false
                 var lastBodySnippet = ""
-                while (System.currentTimeMillis() < pollDeadline) {
+                while (!verificationRequired && !submitTargetMissing && System.currentTimeMillis() < pollDeadline) {
                     try { Thread.sleep(280L) } catch (_: InterruptedException) { break }
                     syncWebViewCookiesBack()
                     val statusJson = evalJsInEngineWebView(statusJs, 1800L) ?: continue
                     val obj = try { JSONObject(statusJson) } catch (_: Exception) { continue }
                     finalHref = obj.optString("href", engineCurrentUrl.ifEmpty { rootUrl })
                     val hasPass = obj.optBoolean("hasPass", false)
+                    if (obj.optBoolean("challenge", false)) {
+                        verificationRequired = true
+                        errText = "طلب الراوتر رمز تحقق أو مصادقة إضافية. افتح صفحة الراوتر وأكملها يدويًا."
+                        trace.append("Router verification challenge detected; automatic login stopped.\n")
+                        break
+                    }
                     val jsAlert = obj.optString("alert", "").trim()
                     val domErr = obj.optString("err", "").trim()
                     lastBodySnippet = obj.optString("body", "")
@@ -1687,7 +1876,9 @@ class MainActivity : AppCompatActivity() {
                     continue
                 }
                 if (errText.isEmpty()) {
-                    errText = if (formFound) {
+                    errText = if (submitTargetMissing) {
+                        "تعذّر تحديد زر دخول واضح وآمن في نموذج الراوتر. افتح الصفحة وأكمل تسجيل الدخول يدويًا."
+                    } else if (formFound) {
                         "لم ينتقل الراوتر للصفحة الرئيسية بعد إدخال البيانات (تأكد من اسم المستخدم وكلمة المرور)."
                     } else {
                         "تعذّر العثور على نموذج الدخول في صفحة الراوتر ($finalHref)."
@@ -1715,7 +1906,13 @@ class MainActivity : AppCompatActivity() {
         lastLoginMethod = "WEBVIEW"
         lastLoginUrl = finalHref.ifEmpty { rootUrl }
         lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<webview-form>&Origin=$rootUrl"
-        lastLoginCode = if (succeeded) 200 else 401
+        lastLoginCode = when {
+            succeeded -> 200
+            verificationRequired -> 428
+            submitTargetMissing -> 409
+            !loginFormFound -> 422
+            else -> 401
+        }
         lastLoginResponse = buildString {
             append("WebView ").append(if (succeeded) "LOGIN OK" else "LOGIN FAILED")
             append("\nURL: ").append(lastLoginUrl)
@@ -2189,22 +2386,30 @@ class MainActivity : AppCompatActivity() {
                 var routerErrText = ""
                 var networkErr = ""
 
-                // Load https://192.168.1.1 directly in WebView; fallback to http only if HTTPS cannot connect
-                try {
-                    val (okHttps, errHttps, _) = performWebViewLogin("https", lastUsername, password)
-                    connected = okHttps
-                    routerErrText = errHttps
-                } catch (e: Exception) {
-                    val prefix = "https://${routerHost} WebView error (${e.message}) -> trying http\n"
-                    networkErr = e.message ?: "خطأ شبكة"
+                fun tryHttpFallback(reason: String) {
+                    val prefix = "HTTPS login unavailable ($reason); trying HTTP\n"
+                    networkErr = reason
+                    routerErrText = ""
                     try {
                         val (okHttp, errHttp, _) = performWebViewLogin("http", lastUsername, password, prefix)
                         connected = okHttp
                         routerErrText = errHttp
                         networkErr = ""
-                    } catch (e2: Exception) {
-                        networkErr = e2.message ?: networkErr
+                    } catch (e: Exception) {
+                        networkErr = e.message ?: networkErr
                     }
+                }
+
+                try {
+                    val (okHttps, errHttps, _) = performWebViewLogin("https", lastUsername, password)
+                    connected = okHttps
+                    routerErrText = errHttps
+                    // Never retry credentials after an explicit rejection or verification challenge.
+                    if (!okHttps && (lastLoginCode == 0 || lastLoginCode == 422)) {
+                        tryHttpFallback(errHttps.ifEmpty { "HTTPS login form unavailable" })
+                    }
+                } catch (e: Exception) {
+                    tryHttpFallback(e.message ?: "HTTPS WebView load failed")
                 }
 
                 // ONLY call post-login endpoints if login response verified success!
@@ -2237,6 +2442,9 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         "تم الاتصال، لكن الحساب بصلاحية: $accountPrivilegeLevel (وليس Admin كامل)."
                     }
+                    lastLoginCode == 428 -> routerErrText
+                    lastLoginCode == 409 -> "تعذّر تحديد زر دخول واضح وآمن: $routerErrText"
+                    lastLoginCode == 422 -> "تعذّر إكمال صفحة الدخول: $routerErrText"
                     routerErrText.isNotEmpty() -> "رفض الراوتر الدخول: $routerErrText"
                     networkErr.isNotEmpty() -> "تأكد من الاتصال بنفس واي فاي راوتر WE ($networkErr)."
                     else -> "تعذّر تسجيل الدخول (HTTP $lastLoginCode). راجع تفاصيل رد الراوتر بالأسفل."
