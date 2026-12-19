@@ -476,13 +476,113 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun bindWebViewToWifiNetwork(wv: WebView): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val activeNet = cm.activeNetwork
+            val caps = cm.getNetworkCapabilities(activeNet)
+            if (activeNet != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    cm.bindProcessToNetwork(activeNet)
+                }
+                return true
+            }
+            // Search for active Wi-Fi network if default is not Wi-Fi
+            var wifiNet: Network? = null
+            cm.allNetworks.forEach { net ->
+                val c = cm.getNetworkCapabilities(net)
+                if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    wifiNet = net
+                }
+            }
+            if (wifiNet != null) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    cm.bindProcessToNetwork(wifiNet)
+                }
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private data class WifiPreflightResult(
+        val wifiConnected: Boolean,
+        val gatewayIp: String,
+        val port80Reachable: Boolean,
+        val port443Reachable: Boolean,
+        val summary: String
+    )
+
+    private fun runWifiPreflightCheck(targetHost: String): WifiPreflightResult {
+        var wifiConnected = false
+        var gatewayIp = targetHost
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val activeNet = cm?.activeNetwork
+            val caps = cm?.activeNetworkCapabilities
+            if (activeNet != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                wifiConnected = true
+                val props = cm.getLinkProperties(activeNet)
+                props?.routes?.forEach { route ->
+                    val gw = route.gateway?.hostAddress
+                    if (!gw.isNullOrBlank() && gw.split(".").size == 4 && !gw.startsWith("0.")) {
+                        gatewayIp = gw
+                    }
+                }
+            } else {
+                cm?.allNetworks?.forEach { net ->
+                    val c = cm.getNetworkCapabilities(net)
+                    if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        wifiConnected = true
+                        val props = cm.getLinkProperties(net)
+                        props?.routes?.forEach { route ->
+                            val gw = route.gateway?.hostAddress
+                            if (!gw.isNullOrBlank() && gw.split(".").size == 4 && !gw.startsWith("0.")) {
+                                gatewayIp = gw
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        val checkHost = gatewayIp.ifEmpty { targetHost }
+        val p80 = checkTcpPortReachable(checkHost, 80, 3200)
+        val p443 = checkTcpPortReachable(checkHost, 443, 3200)
+
+        val summary = buildString {
+            append("WiFi Connected: ").append(wifiConnected)
+            append(", Gateway: ").append(checkHost)
+            append(", Port 80: ").append(if (p80) "OPEN" else "CLOSED/TIMEOUT")
+            append(", Port 443: ").append(if (p443) "OPEN" else "CLOSED/TIMEOUT")
+        }
+        return WifiPreflightResult(wifiConnected, checkHost, p80, p443, summary)
+    }
+
+    private fun checkTcpPortReachable(host: String, port: Int, timeoutMs: Int): Boolean {
+        var socket: Socket? = null
+        return try {
+            socket = Socket()
+            socket.connect(InetSocketAddress(host, port), timeoutMs)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { socket?.close() } catch (_: Exception) {}
+        }
+    }
+
     private fun loadUrlInEngineWebView(
         url: String,
-        waitAfterLoadMs: Long = 450L,
-        timeoutMs: Long = 7000L
+        waitAfterLoadMs: Long = 600L,
+        timeoutMs: Long = 25000L
     ): Boolean {
         val wv = engineWebView ?: return false
         if (Looper.myLooper() == Looper.getMainLooper()) return false
+        bindWebViewToWifiNetwork(wv)
         val loadLatch = CountDownLatch(1)
         engineLastLoadError = null
         synchronized(engineEventLog) { engineEventLog.setLength(0) }
@@ -1312,6 +1412,11 @@ class MainActivity : AppCompatActivity() {
     ): Triple<Boolean, String, String> {
         val trace = StringBuilder(tracePrefix)
         routerScheme = scheme
+
+        val preflight = runWifiPreflightCheck(routerHost)
+        trace.append("PREFLIGHT -> ").append(preflight.summary).append("\n")
+        val effectiveHost = preflight.gatewayIp.ifEmpty { routerHost }
+
         val rootUrl = "$scheme://$routerHost/"
         var succeeded = false
         var errText = ""
@@ -1320,7 +1425,7 @@ class MainActivity : AppCompatActivity() {
         synchronized(engineLock) {
             for (attempt in 1..2) {
                 lastEngineJsAlert = ""
-                val loaded = loadUrlInEngineWebView(rootUrl, 600L, 11000L)
+                val loaded = loadUrlInEngineWebView(rootUrl, 800L, 25000L)
                 val loadErr = engineLastLoadError
                 val evLog = synchronized(engineEventLog) { engineEventLog.toString() }
                 trace.append("LOAD ").append(rootUrl).append(" (try ").append(attempt).append(") -> ")
@@ -1347,7 +1452,7 @@ class MainActivity : AppCompatActivity() {
                     lastLoginUrl = rootUrl
                     lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<webview-form>"
                     lastLoginCode = 0
-                    lastLoginResponse = "WebView Load Error: $reason\n$htmlHead"
+                    lastLoginResponse = "WebView Load Error: $reason\nPreflight: ${preflight.summary}\n$htmlHead"
                     lastLoginTime = nowTimeStr()
                     lastLoginTrace = trace.toString()
                     throw java.io.IOException(reason)
