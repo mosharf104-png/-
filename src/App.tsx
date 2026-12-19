@@ -6,7 +6,6 @@ import {
   Gauge,
   Globe,
   LogOut,
-  Router,
   Smartphone,
 } from 'lucide-react';
 import {
@@ -310,9 +309,12 @@ export default function App() {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-white border-l border-slate-200 p-4 sticky top-0 h-dvh">
         <div className="flex items-center gap-3 px-2 py-2 mb-5">
-          <div className="w-10 h-10 rounded-xl bg-[#F3EEF9] text-[#5B2D90] flex items-center justify-center shrink-0">
-            <Router className="w-5 h-5" aria-hidden="true" />
-          </div>
+          <img
+            src="/src/assets/images/we_router_icon.png"
+            alt="شعار مدير راوتر WE"
+            referrerPolicy="no-referrer"
+            className="w-10 h-10 rounded-xl object-cover shrink-0 shadow-xs"
+          />
           <div className="min-w-0">
             <div className="text-sm font-bold text-slate-900 truncate">
               راوتر WE

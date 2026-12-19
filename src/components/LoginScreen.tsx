@@ -6,7 +6,6 @@ import {
   EyeOff,
   Globe,
   Lock,
-  Router,
   Server,
   ShieldAlert,
   Trash2,
@@ -67,9 +66,12 @@ export function LoginScreen({
         <section className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-3 mb-6">
-              <div className="w-11 h-11 rounded-xl bg-[#F3EEF9] text-[#5B2D90] flex items-center justify-center shrink-0">
-                <Router className="w-6 h-6" aria-hidden="true" />
-              </div>
+              <img
+                src="/src/assets/images/we_router_icon.png"
+                alt="شعار مدير راوتر WE"
+                referrerPolicy="no-referrer"
+                className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-xs"
+              />
               <div>
                 <h1 className="text-xl sm:text-2xl font-bold text-slate-900 leading-tight">
                   مدير راوتر WE — DN8245V-56
