@@ -330,15 +330,16 @@ export async function fetchLiveDevices(
 export function setNativeMacBlocked(
   mac: string,
   addToList: boolean
-): { ok: boolean; message: string } | null {
+): { ok: boolean; message: string; diag?: string } | null {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter) return null;
   try {
     const resJson = window.AndroidRouter.setMacBlocked(mac, addToList);
-    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string };
+    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string; diag?: string };
     return {
       ok: Boolean(parsed.ok),
       message:
         parsed.message || (parsed.ok ? 'تم إرسال الأمر للراوتر بنجاح.' : 'تعذّر تنفيذ الأمر.'),
+      diag: parsed.diag,
     };
   } catch {
     return { ok: false, message: 'فشل التواصل مع الراوتر لتنفيذ أمر القائمة.' };
@@ -347,16 +348,17 @@ export function setNativeMacBlocked(
 
 export function setNativeMacFilterMode(
   policy: MacFilterState
-): { ok: boolean; message: string } | null {
+): { ok: boolean; message: string; diag?: string } | null {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter?.setMacFilterMode) return null;
   try {
     const resJson = window.AndroidRouter.setMacFilterMode(policy);
-    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string };
+    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string; diag?: string };
     return {
       ok: Boolean(parsed.ok),
       message:
         parsed.message ||
         (parsed.ok ? 'تم تحديث وضع القائمة على الراوتر.' : 'تعذّر تغيير وضع القائمة.'),
+      diag: parsed.diag,
     };
   } catch {
     return { ok: false, message: 'فشل التواصل مع الراوتر لتغيير وضع القائمة.' };
@@ -421,7 +423,7 @@ export function syncNativeProtectedMac(mac: string | null): void {
 export function parseHuaweiBlockedMacs(raw: string): Set<string> {
   const blocked = new Set<string>();
   const macRegex = /([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}/g;
-  const ctorRegex = /new\s+(?:stMacFilter|MacFilterInfo|WLANMacFilter)\(([\s\S]*?)\)/g;
+  const ctorRegex = /new\s+(?:stMacFilter\w*|MacFilterInfo\w*|WLANMacFilter\w*)\(([\s\S]*?)\)/g;
   let match: RegExpExecArray | null;
   while ((match = ctorRegex.exec(raw)) !== null) {
     const m = match[1].match(macRegex);
@@ -628,12 +630,22 @@ export function parseHuaweiUserDevInfo(
     const mac = macRaw.toUpperCase().replace(/-/g, ':');
     if (mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') return;
 
-    const hasSpecificPort = /5g|ssid5|ssid2|wlan2|^(lan|eth)|ethernet/i.test(portInfo);
-    const connectionType: ConnectedDevice['connectionType'] = /5g|ssid5|ssid2|wlan2/i.test(
-      portInfo
-    )
+    const is5gToken = (t: string) =>
+      /\b5\s*g(?:hz)?\b|ssid[-_]?[5-8]\b|wlan[-_]?[5-8]\b|wlan2\b|\b11ac\b|\b11ax\b|\b11a\b/i.test(t);
+    const isLanToken = (t: string) =>
+      /\blan[-_]?[1-8]\b|\beth(?:ernet)?[-_]?\d*\b|\bwired\b/i.test(t);
+    const is24gToken = (t: string) =>
+      /2\.4\s*g(?:hz)?|ssid[-_]?[1-4]\b|wlan[-_]?[1-4]\b|\b11n\b|\b11bg\b|\b11b\b|\b11g\b/i.test(t);
+
+    const has5g = is5gToken(portInfo);
+    const has24g = is24gToken(portInfo);
+    const hasLan = isLanToken(portInfo);
+    const hasSpecificPort = has5g || has24g || hasLan;
+    const connectionType: ConnectedDevice['connectionType'] = has5g
       ? 'wifi-5g'
-      : /^(lan|eth)/i.test(portInfo) || /ethernet/i.test(portInfo)
+      : has24g
+      ? 'wifi-2.4g'
+      : hasLan
       ? 'lan'
       : 'wifi-2.4g';
 
@@ -655,10 +667,10 @@ export function parseHuaweiUserDevInfo(
       if ((!existing.device.ip || existing.device.ip === '0.0.0.0') && ip && ip !== '0.0.0.0') {
         existing.device.ip = ip;
       }
-      if (!existing.hasSpecificPort && hasSpecificPort) {
+      if (has5g || (!existing.hasSpecificPort && hasSpecificPort)) {
         existing.device.connectionType = connectionType;
         existing.device.signalLabel = signalLabel;
-        existing.hasSpecificPort = true;
+        existing.hasSpecificPort = hasSpecificPort;
       }
       if (!isBlocked && isOnline && !existing.device.online) {
         existing.device.online = true;
@@ -714,12 +726,18 @@ export function parseHuaweiUserDevInfo(
       /^InternetGatewayDevice\./i.test(args[0] || '');
     const picked = pickBestDeviceName(args, mac, ip, isUserDevLayout);
     const isOnline = args.some((a) => a.toLowerCase() === 'online' || a.toLowerCase() === 'active');
-    const portInfo = args.find((a) => /ssid|wlan|lan|eth|wifi|5g/i.test(a)) || '';
+    // Skip TR-069 domain paths (args[0] contains "LANDevice" even for 5GHz Wi-Fi clients!)
+    const nonDomainArgs = args.filter((a) => !/^InternetGatewayDevice\./i.test(a));
+    const portInfo = nonDomainArgs
+      .filter((a) =>
+        /ssid|wlan|5\s*g|2\.4\s*g|\blan[-_]?\d+\b|\beth\b|ethernet|wifi|11ac|11ax|11n|11a\b/i.test(a)
+      )
+      .join(' ');
     upsertDevice(mac, ip, picked.name, picked.score, isOnline, portInfo);
   }
 
   // Pass 2: Always run explicit key-value & IP+MAC line scan so DHCP/alias objects
-  // from any probed endpoint can upgrade missing/generic hostnames.
+  // from any probed endpoint can upgrade missing/generic hostnames and band info.
   const rowPatterns = [
     {
       regex:
@@ -754,11 +772,17 @@ export function parseHuaweiUserDevInfo(
       }
 
       const isOnline = !/offline|inactive/i.test(snippet);
-      const portInfo = /5g|ssid5|ssid2/i.test(snippet)
-        ? '5G'
-        : /lan|eth/i.test(snippet)
-        ? 'LAN'
-        : 'WIFI';
+      // Strip InternetGatewayDevice.* paths before detecting band/port
+      const cleanedSnippet = snippet.replace(/InternetGatewayDevice\.[^\s"',;)]+/gi, ' ');
+      const portInfo = /\b5\s*g(?:hz)?\b|ssid[-_]?[5-8]\b|wlan[-_]?[5-8]\b|wlan2\b|11ac|11ax/i.test(
+        cleanedSnippet
+      )
+        ? 'SSID5 5G'
+        : /2\.4\s*g(?:hz)?|ssid[-_]?[1-4]\b|wlan[-_]?[1-4]\b/i.test(cleanedSnippet)
+        ? 'SSID1 2.4G'
+        : /\blan[-_]?[1-8]\b|\beth(?:ernet)?\b|\bwired\b/i.test(cleanedSnippet)
+        ? 'LAN1'
+        : '';
       upsertDevice(mac, ip, chosenName, chosenScore, isOnline, portInfo);
     }
   }
@@ -812,20 +836,21 @@ export function buildRebootRequestSpec(
     timestamp: formatTimeNow(),
     action: 'إعادة تشغيل الراوتر (ResetBoard)',
     method: 'POST',
-    url: `${base}/html/ssmp/accoutcfg/set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard`,
+    url: `${base}/html/ssmp/reset/set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard&RequestFile=html/ssmp/reset/reset.asp`,
     body: 'x.X_HW_Token=<onttoken>',
     statusNote: noteOverride || 'ينقطع الاتصال لمدة دقيقة إلى دقيقتين أثناء إعادة التشغيل.',
   };
 }
 
-export function triggerNativeReboot(): { ok: boolean; message: string } | null {
+export function triggerNativeReboot(): { ok: boolean; message: string; diag?: string } | null {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter?.rebootRouter) return null;
   try {
     const raw = window.AndroidRouter.rebootRouter();
-    const parsed = JSON.parse(raw) as { ok?: boolean; message?: string };
+    const parsed = JSON.parse(raw) as { ok?: boolean; message?: string; diag?: string };
     return {
       ok: Boolean(parsed.ok),
       message: parsed.message || (parsed.ok ? 'تم إرسال أمر إعادة التشغيل.' : 'تعذّر إعادة التشغيل.'),
+      diag: parsed.diag,
     };
   } catch {
     return { ok: false, message: 'فشل إرسال أمر إعادة التشغيل للراوتر.' };
@@ -868,89 +893,212 @@ function firstMatch(text: string, patterns: RegExp[]): string {
   return '—';
 }
 
-function formatKbpsToMbps(val: string): string {
+function formatRateToMbps(val: string): string {
   const num = Number(val.replace(/[^\d.]/g, ''));
   if (!Number.isFinite(num) || num <= 0) return '—';
-  // Huawei DSL rates are often in kbps when > 500
-  const mbps = num > 500 ? num / 1000 : num;
-  return mbps.toFixed(1);
+  if (num > 1_000_000) return (num / 1_000_000).toFixed(1);
+  if (num > 500) return (num / 1000).toFixed(1);
+  return num.toFixed(1);
+}
+
+function formatDbValue(val: string): string {
+  if (val === '—') return '—';
+  const cleaned = val.replace(/[^\d.\-]/g, '');
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return '—';
+  // Huawei VDSL2 reports NoiseMargin / Attenuation in tenths of dB (e.g. 125 => 12.5 dB)
+  if (!cleaned.includes('.') && num >= 60) {
+    return (num / 10).toFixed(1);
+  }
+  return cleaned;
+}
+
+function formatUptimeArabic(raw: string): string {
+  if (!raw || raw === '—') return '—';
+  if (/^\d+$/.test(raw.trim())) {
+    const totalSec = Number(raw.trim());
+    if (!Number.isFinite(totalSec) || totalSec <= 0) return '—';
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    if (days > 0) return `${days} يوم و${hours} ساعة`;
+    if (hours > 0) return `${hours} ساعة و${mins} دقيقة`;
+    return `${mins} دقيقة`;
+  }
+  return raw.trim();
+}
+
+function isPublicIpv4(ip: string): boolean {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return false;
+  if (ip === '0.0.0.0' || ip.startsWith('127.') || ip.startsWith('192.168.') || ip.startsWith('10.')) {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Honestly extracts whatever WAN/DSL/DeviceInfo fields the router exposes.
- * Returns '—' when a firmware build hides a metric instead of inventing fake numbers.
+ * Honestly extracts WAN/DSL/DeviceInfo fields across Huawei DN8245V-56 formats:
+ * 1) JS key/value pairs & JSON APIs (/api/ntwk/dslinfo, /api/system/deviceinfo)
+ * 2) Huawei constructor tuples (new stDeviceInfo, new WanPPP, new WanIP, new stDslInfo)
+ * 3) HTML table label/value cells (<td>Downstream ...</td><td>...</td>)
+ * Returns '—' when firmware genuinely hides a metric — never invents fake numbers.
  */
 export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
-  const model = firstMatch(raw, [
+  let model = firstMatch(raw, [
     /ProductName["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
     /DeviceType["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
     /ModelName["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
+    /"?model"?\s*:\s*"([^"]{3,48})"/i,
+    /\b(DN8245V(?:-56)?|DG8045|HG\d{3,4}[A-Z0-9-]*|EG\d{3,4}[A-Z0-9-]*)\b/i,
   ]);
-  const firmware = firstMatch(raw, [
+  let firmware = firstMatch(raw, [
     /SoftwareVersion["']?\s*[:=]\s*["']([^"']{3,64})["']/i,
     /SoftVersion["']?\s*[:=]\s*["']([^"']{3,64})["']/i,
+    /"?SoftwareVersion"?\s*:\s*"([^"]{3,64})"/i,
+    /\b(V\d{3}R\d{3}C\d{2}[A-Z0-9]*)\b/,
   ]);
-  const uptime = firstMatch(raw, [
-    /UpTime["']?\s*[:=]\s*["']([^"']{2,40})["']/i,
-    /SysUpTime["']?\s*[:=]\s*["']([^"']{2,40})["']/i,
+  let uptime = firstMatch(raw, [
+    /UpTime["']?\s*[:=]\s*["']?([^"',;}\n]{2,40})/i,
+    /SysUpTime["']?\s*[:=]\s*["']?([^"',;}\n]{2,40})/i,
+    /SystemUptime["']?\s*[:=]\s*["']?([^"',;}\n]{2,40})/i,
   ]);
-  const wanIp = firstMatch(raw, [
+  let wanIp = firstMatch(raw, [
     /ExternalIPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
     /IPv4IPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /IPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
   ]);
-  const dns = firstMatch(raw, [
+  if (wanIp !== '—' && !isPublicIpv4(wanIp)) wanIp = '—';
+
+  let dns = firstMatch(raw, [
     /DNSServers["']?\s*[:=]\s*["']([^"']{7,48})["']/i,
     /IPv4PrimaryDNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /PrimaryDNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /DNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3}(?:,\s*\d{1,3}(?:\.\d{1,3}){3})?)["']/i,
   ]);
 
-  const downRaw = firstMatch(raw, [
+  let downRaw = firstMatch(raw, [
     /DownstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /CurrDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /ActualDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /DownstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownStreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Downstream\s+(?:Current|Actual|Sync)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
     /RxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
   ]);
-  const upRaw = firstMatch(raw, [
+  let upRaw = firstMatch(raw, [
     /UpstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /CurrUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /ActualUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /UpstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpStreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Upstream\s+(?:Current|Actual|Sync)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
     /TxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
   ]);
-  const maxDownRaw = firstMatch(raw, [
+  let maxDownRaw = firstMatch(raw, [
     /DownstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /MaxDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /AttainableDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Downstream\s+(?:Max|Attainable)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
   ]);
-  const maxUpRaw = firstMatch(raw, [
+  let maxUpRaw = firstMatch(raw, [
     /UpstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /MaxUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /AttainableUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Upstream\s+(?:Max|Attainable)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
   ]);
-  const snrDownDb = firstMatch(raw, [
+  let snrDownDb = firstMatch(raw, [
     /DownstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownSnrMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /SNRDown["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Downstream\s+(?:SNR|Noise)\s+Margin[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
   ]);
-  const snrUpDb = firstMatch(raw, [
+  let snrUpDb = firstMatch(raw, [
     /UpstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpSnrMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /SNRUp["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Upstream\s+(?:SNR|Noise)\s+Margin[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
   ]);
   const attenuationDownDb = firstMatch(raw, [
     /DownstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Downstream\s+(?:Line\s+)?Attenuation[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
   ]);
   const attenuationUpDb = firstMatch(raw, [
     /UpstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Upstream\s+(?:Line\s+)?Attenuation[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
   ]);
 
+  // Pass 2: Huawei JS constructors (new stDeviceInfo, new WanPPP, new WanIP, new stDslInfo)
+  if (wanIp === '—' || dns === '—') {
+    const wanCtor = /new\s+(?:WanPPP|WanIP|WanInfo|stWanInfo|WanPPPInfo|WanIPInfo)\(([\s\S]*?)\)/g;
+    let wm: RegExpExecArray | null;
+    while ((wm = wanCtor.exec(raw)) !== null) {
+      const args = splitJsArgs(wm[1]);
+      if (wanIp === '—') {
+        const pub = args.find((a) => isPublicIpv4(a));
+        if (pub) wanIp = pub;
+      }
+      if (dns === '—') {
+        const dnsArg = args.find((a) =>
+          /^\d{1,3}(\.\d{1,3}){3}(,\s*\d{1,3}(\.\d{1,3}){3})?$/.test(a) &&
+          !a.startsWith('0.0.0.0') &&
+          !a.startsWith('192.168.') &&
+          !a.startsWith('255.') &&
+          a !== wanIp
+        );
+        if (dnsArg) dns = dnsArg;
+      }
+    }
+  }
+
+  if (firmware === '—' || model === '—') {
+    const devCtor = /new\s+(?:stDeviceInfo|DeviceInfo)\(([\s\S]*?)\)/g;
+    let dm: RegExpExecArray | null;
+    while ((dm = devCtor.exec(raw)) !== null) {
+      const args = splitJsArgs(dm[1]);
+      if (firmware === '—') {
+        const fw = args.find((a) => /^V\d{3}R\d{3}/i.test(a));
+        if (fw) firmware = fw;
+      }
+      if (model === '—') {
+        const md = args.find((a) => /(DN8245|DG8045|HG\d+|EG\d+)/i.test(a));
+        if (md) model = md;
+      }
+    }
+  }
+
+  const hasAnyMetric =
+    downRaw !== '—' ||
+    upRaw !== '—' ||
+    wanIp !== '—' ||
+    firmware !== '—' ||
+    snrDownDb !== '—';
   const isConnected = wanIp !== '—' || /connected/i.test(raw);
+  const compactSample = !hasAnyMetric && raw.trim()
+    ? `\n--- sample ---\n${raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 420)}`
+    : '';
+
   return {
     model: model === '—' ? 'Huawei DN8245V-56' : model,
     firmware,
-    uptime,
+    uptime: formatUptimeArabic(uptime),
     wanIp,
     dns,
-    downSpeedMbps: downRaw === '—' ? '—' : formatKbpsToMbps(downRaw),
-    upSpeedMbps: upRaw === '—' ? '—' : formatKbpsToMbps(upRaw),
-    maxDownMbps: maxDownRaw === '—' ? '—' : formatKbpsToMbps(maxDownRaw),
-    maxUpMbps: maxUpRaw === '—' ? '—' : formatKbpsToMbps(maxUpRaw),
-    snrDownDb,
-    snrUpDb,
-    attenuationDownDb,
-    attenuationUpDb,
-    statusLabel: isConnected ? 'متصل بالإنترنت' : 'تمت القراءة (بعض القيم مخفية من الفيرموير)',
-    sourceDiag: diag,
+    downSpeedMbps: downRaw === '—' ? '—' : formatRateToMbps(downRaw),
+    upSpeedMbps: upRaw === '—' ? '—' : formatRateToMbps(upRaw),
+    maxDownMbps: maxDownRaw === '—' ? '—' : formatRateToMbps(maxDownRaw),
+    maxUpMbps: maxUpRaw === '—' ? '—' : formatRateToMbps(maxUpRaw),
+    snrDownDb: formatDbValue(snrDownDb),
+    snrUpDb: formatDbValue(snrUpDb),
+    attenuationDownDb: formatDbValue(attenuationDownDb),
+    attenuationUpDb: formatDbValue(attenuationUpDb),
+    statusLabel: isConnected
+      ? 'متصل بالإنترنت'
+      : hasAnyMetric
+      ? 'تمت قراءة بعض القيم من الراوتر'
+      : 'لم تتطابق بيانات هذا الإصدار تلقائياً',
+    sourceDiag: diag ? `${diag.trim()}${compactSample}` : undefined,
   };
 }
 

@@ -198,9 +198,9 @@ export default function App() {
 
   const appVersion = useMemo(() => {
     try {
-      return window.AndroidRouter?.getVersionName?.() || '3.0.0';
+      return window.AndroidRouter?.getVersionName?.() || '3.1.0';
     } catch {
-      return '3.0.0';
+      return '3.1.0';
     }
   }, []);
 
@@ -432,7 +432,9 @@ export default function App() {
   const handleRebootRouter = async () => {
     if (mode === 'live' && hasNativeAndroidBridge()) {
       const res = triggerNativeReboot();
-      pushLog(buildRebootRequestSpec(credentials.host, res?.message));
+      const spec = buildRebootRequestSpec(credentials.host, res?.message);
+      if (res?.diag) spec.body = `${spec.body}\n\n--- diag ---\n${res.diag}`;
+      pushLog(spec);
       setToast(
         res?.message || 'تعذّر إرسال أمر إعادة التشغيل — افتح تبويب «الراوتر».'
       );
@@ -480,19 +482,22 @@ export default function App() {
 
     if (mode === 'live' && hasNativeAndroidBridge()) {
       const res = setNativeMacBlocked(upper, willBlock);
-      pushLog(buildBlockMacRequestSpec(credentials.host, upper, willBlock, res?.message));
+      const spec = buildBlockMacRequestSpec(credentials.host, upper, willBlock, res?.message);
+      if (res?.diag) spec.body = `${spec.body}\n\n--- diag ---\n${res.diag}`;
+      pushLog(spec);
       if (res?.ok) {
         setLiveFilterMacs((prev) =>
           willBlock ? Array.from(new Set([...prev, upper])) : prev.filter((m) => m !== upper)
         );
         setToast(
-          willBlock
-            ? `تم إضافة ${upper} للقائمة السوداء.`
-            : `تم إزالة ${upper} من القائمة السوداء.`
+          res.message ||
+            (willBlock
+              ? `تم حظر ${upper} وتأكيده داخل الراوتر.`
+              : `تم إزالة ${upper} من القائمة السوداء.`)
         );
         window.setTimeout(() => {
           void loadLiveDevicesList(credentials.proxyUrl);
-        }, 1200);
+        }, 900);
       } else {
         setToast(
           res?.message || 'تعذّر تنفيذ الأمر — افتح «الراوتر ← حظر MAC».'
@@ -625,7 +630,9 @@ export default function App() {
 
     if (mode === 'live' && hasNativeAndroidBridge()) {
       const res = setNativeMacFilterMode(targetMode);
-      pushLog(buildFilterModeRequestSpec(credentials.host, targetMode, res?.message));
+      const spec = buildFilterModeRequestSpec(credentials.host, targetMode, res?.message);
+      if (res?.diag) spec.body = `${spec.body}\n\n--- diag ---\n${res.diag}`;
+      pushLog(spec);
       if (res?.ok) {
         setRouterFilterMode(targetMode);
         saveMacFilterState(targetMode);

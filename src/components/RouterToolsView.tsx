@@ -257,17 +257,29 @@ export function RouterToolsView({
           </div>
         </div>
 
-        {mode === 'live' && lineStats.downSpeedMbps === '—' && (
-          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>بعض أرقام الخط مخفية في هذا الفيرموير — يمكنك رؤيتها كاملة من صفحة WAN.</span>
-            <button
-              type="button"
-              onClick={() => onOpenRouterShortcut('/html/bbsp/waninfo/waninfo.asp')}
-              className="font-semibold text-[#5B2D90] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <span>فتح إحصائيات WAN</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </button>
+        {mode === 'live' && (lineStats.downSpeedMbps === '—' || lineStats.wanIp === '—') && (
+          <div className="pt-2 border-t border-slate-100 space-y-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span>بعض أرقام الخط مخفية في هذا الفيرموير — يمكنك رؤيتها كاملة من صفحة WAN.</span>
+              <button
+                type="button"
+                onClick={() => onOpenRouterShortcut('/html/bbsp/waninfo/waninfo.asp')}
+                className="font-semibold text-[#5B2D90] hover:underline inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>فتح إحصائيات WAN</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {lineStats.sourceDiag && (
+              <details className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2">
+                <summary className="cursor-pointer font-semibold text-slate-700 select-none">
+                  تفاصيل فحص مسارات الخط (تشخيص)
+                </summary>
+                <pre className="mt-2 text-[10px] font-mono text-slate-700 dir-ltr text-left overflow-x-auto whitespace-pre-wrap break-all">
+                  {lineStats.sourceDiag}
+                </pre>
+              </details>
+            )}
           </div>
         )}
       </section>
