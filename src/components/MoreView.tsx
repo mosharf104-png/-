@@ -8,15 +8,17 @@ import {
   RefreshCw,
   Smartphone,
 } from 'lucide-react';
-import { CommandLogEntry, GitHubReleaseInfo } from '../types/router';
+import { CommandLogEntry, ConnectionMode, GitHubReleaseInfo } from '../types/router';
 import { fetchGithubReleases, normalizeGithubRepo } from '../lib/huaweiClient';
 import { loadGithubRepo, saveGithubRepo } from '../lib/storage';
 import { ApiGuideView } from './ApiGuideView';
+import { RouterDebugPanel } from './RouterDebugPanel';
 import routerIconUrl from '../assets/images/we_router_icon.png';
 
 interface MoreViewProps {
   commandLog: CommandLogEntry[];
   appVersion: string;
+  mode: ConnectionMode;
 }
 
 type MoreSubTab = 'about' | 'api';
@@ -27,7 +29,7 @@ function formatBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
-export function MoreView({ commandLog, appVersion }: MoreViewProps) {
+export function MoreView({ commandLog, appVersion, mode }: MoreViewProps) {
   const [subTab, setSubTab] = useState<MoreSubTab>('about');
   const [repoInput, setRepoInput] = useState<string>(() => loadGithubRepo());
   const [loading, setLoading] = useState(false);
@@ -92,6 +94,8 @@ export function MoreView({ commandLog, appVersion }: MoreViewProps) {
           <span>مسارات الـ API والسجل</span>
         </button>
       </div>
+
+      <RouterDebugPanel mode={mode} commandLog={commandLog} />
 
       {subTab === 'about' ? (
         <div className="space-y-5">

@@ -114,6 +114,11 @@ export interface LineStats {
   snrUpDb: string;
   attenuationDownDb: string;
   attenuationUpDb: string;
+  crcErrors?: string;
+  fecErrors?: string;
+  hecErrors?: string;
+  esErrors?: string;
+  modulation?: string;
   statusLabel: string;
   sourceDiag?: string;
 }

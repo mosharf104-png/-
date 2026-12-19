@@ -35,6 +35,8 @@ export interface AndroidRouterBridge {
   getVersionName?(): string;
   getLocalIpAddress?(): string;
   setProtectedMac?(mac: string): void;
+  getLastHttpDebug?(): string;
+  inspectWlanFilterPage?(): string;
 }
 
 declare global {
@@ -151,6 +153,8 @@ export interface LiveLoginResult {
   ok: boolean;
   reason?: 'mixed-content' | 'cors-or-unreachable' | 'auth-failed';
   message: string;
+  privilegeLevel?: string;
+  isAdmin?: boolean;
 }
 
 /**
@@ -167,11 +171,18 @@ export async function attemptRouterLogin(
   if (hasNativeAndroidBridge() && window.AndroidRouter) {
     try {
       const rawJson = window.AndroidRouter.login(host, creds.username, creds.password);
-      const parsed = JSON.parse(rawJson) as { ok?: boolean; message?: string };
+      const parsed = JSON.parse(rawJson) as {
+        ok?: boolean;
+        message?: string;
+        privilegeLevel?: string;
+        isAdmin?: boolean;
+      };
       if (parsed.ok) {
         return {
           ok: true,
           message: parsed.message || 'تم الاتصال براوتر WE بنجاح!',
+          privilegeLevel: parsed.privilegeLevel,
+          isAdmin: parsed.isAdmin,
         };
       }
       return {
@@ -436,13 +447,20 @@ export function parseHuaweiBlockedMacs(raw: string): Set<string> {
   return blocked;
 }
 
-function unescapeJsString(s: string): string {
+function decodeHuaweiEscapes(s: string): string {
   return s
     .replace(/\\x([0-9A-Fa-f]{2})/g, (_, h) =>
       String.fromCharCode(parseInt(h, 16))
     )
+    .replace(/\\u([0-9A-Fa-f]{4})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16))
+    )
     .replace(/\\"/g, '"')
     .replace(/\\'/g, "'");
+}
+
+function unescapeJsString(s: string): string {
+  return decodeHuaweiEscapes(s);
 }
 
 function splitJsArgs(argList: string): string[] {
@@ -485,6 +503,70 @@ function splitJsArgs(argList: string): string[] {
   return result;
 }
 
+interface HuaweiCtorRecord {
+  ctorName: string;
+  args: string[];
+  fields: Record<string, string>;
+}
+
+/**
+ * Extracts `function Ctor(p0, p1, ...) { this.Field = p0; ... }` definitions
+ * and binds `new Ctor(v0, v1, ...)` calls into named field maps so positional
+ * Huawei ASP tuples decode cleanly regardless of firmware version.
+ */
+function extractHuaweiCtorRecords(
+  raw: string,
+  ctorNames: string[]
+): HuaweiCtorRecord[] {
+  const paramMap = new Map<string, string[]>();
+  const propMap = new Map<string, Record<number, string>>();
+
+  const fnRegex =
+    /function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{([\s\S]{0,4000}?)\}/g;
+  let fnMatch: RegExpExecArray | null;
+  while ((fnMatch = fnRegex.exec(raw)) !== null) {
+    const name = fnMatch[1];
+    if (!ctorNames.some((n) => n.toLowerCase() === name.toLowerCase())) continue;
+    const params = fnMatch[2]
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    paramMap.set(name.toLowerCase(), params);
+
+    const body = fnMatch[3];
+    const indexToField: Record<number, string> = {};
+    const assignRegex = /this\.([A-Za-z0-9_]+)\s*=\s*([A-Za-z0-9_]+)\s*;/g;
+    let am: RegExpExecArray | null;
+    while ((am = assignRegex.exec(body)) !== null) {
+      const pIdx = params.indexOf(am[2]);
+      if (pIdx >= 0) {
+        indexToField[pIdx] = am[1];
+      }
+    }
+    propMap.set(name.toLowerCase(), indexToField);
+  }
+
+  const nameGroup = ctorNames.join('|');
+  const newRegex = new RegExp(`new\\s+(${nameGroup})\\(([\\s\\S]*?)\\)`, 'gi');
+  const records: HuaweiCtorRecord[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = newRegex.exec(raw)) !== null) {
+    const ctorName = m[1];
+    const key = ctorName.toLowerCase();
+    const args = splitJsArgs(m[2]);
+    const fields: Record<string, string> = {};
+    const params = paramMap.get(key) || [];
+    const mappedProps = propMap.get(key) || {};
+    for (let i = 0; i < args.length; i++) {
+      const val = args[i];
+      if (mappedProps[i]) fields[mappedProps[i]] = val;
+      if (params[i] && !fields[params[i]]) fields[params[i]] = val;
+    }
+    records.push({ ctorName, args, fields });
+  }
+  return records;
+}
+
 function isRandomizedMac(mac: string): boolean {
   const secondChar = mac.charAt(1).toUpperCase();
   return secondChar === '2' || secondChar === '6' || secondChar === 'A' || secondChar === 'E';
@@ -499,7 +581,7 @@ function scoreDeviceName(raw: string, mac: string, ip: string): number {
   if (/^(online|offline|active|inactive|connected|disconnected|idle)$/i.test(v)) return -1;
   if (/^(dhcp|static|auto|manual|ipv4|ipv6|bridge|route|router|ap|sta|internet)$/i.test(v)) return -1;
   if (/^(wifi|wi-fi|wireless|eth|ethernet|wired|lan|wan|2\.4g|5g|2\.4ghz|5ghz|dual)$/i.test(v)) return -1;
-  if (/^(ssid\d*|lan\d+|wlan\d+|wan\d+|br\d+|ppp\d*|ath\d+|wl\d+|port\d+)$/i.test(v)) return -1;
+  if (/^(ssid\d*|lan\d+|wlan\d+|wan\d+|br\d+|ppp\d*|ath\d+|wl\d+|rai\d+|ra\d+|port\d+)$/i.test(v)) return -1;
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return -1;
   if (/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(v)) return -1;
   if (/^[0-9A-Fa-f:]+::[0-9A-Fa-f:]*$/.test(v)) return -1;
@@ -541,7 +623,7 @@ function pickBestDeviceName(
       // DevStatus(6), PortType(7), Time(8), HostName(9), ..., UserDevAlias(11+)
       if (i === 9) adjusted += 25;
       else if (i >= 10) adjusted += 15;
-      else if (i === 5) adjusted -= 20; // DevType is lower priority than HostName
+      else if (i === 5) adjusted -= 20;
     }
 
     if (adjusted > bestScore) {
@@ -604,16 +686,23 @@ function extractExplicitNameFromSnippet(
   return null;
 }
 
+const REGEX_5G_PORT =
+  /\b5\s*g(?:hz)?\b|5\.0\s*g|ssid[-_\s]?[5-8]\b|wlan[-_\s]?[5-8]\b|wlan2\b|\bath[2-9]\b|\brai\d*\b|\bwl1\b|\b11ac\b|\b11ax\b|\b11na\b|\b11a\b|vht/i;
+const REGEX_LAN_PORT =
+  /\blan[-_\s]?[1-8]\b|\beth(?:ernet)?[-_\s]?\d*\b|\bwired\b/i;
+const REGEX_24G_PORT =
+  /2\.4\s*g(?:hz)?|ssid[-_\s]?[1-4]\b|wlan[-_\s]?[1-4]\b|\bath[01]\b|\bra0\b|\bwl0\b|\b11n\b|\b11bg\b|\b11b\b|\b11g\b/i;
+
 /**
  * Robust parser for Huawei DN8245V-56 / EchoLife device endpoints.
  * Handles USERDevice(...), USERDeviceNew(...), DhcpInfo(...), LanUserDevInfo(...),
- * and JSON/object-literal fallback rows containing IPv4 + MAC pairs.
- * Merges duplicate MAC entries across all probed endpoints so real hostnames win.
+ * JSON/object-literal IP+MAC rows, and WLAN associated-station enrichment (2.4G vs 5G).
  */
 export function parseHuaweiUserDevInfo(
-  raw: string,
+  rawInput: string,
   blockedSet: Set<string> = new Set()
 ): ConnectedDevice[] {
+  const raw = decodeHuaweiEscapes(rawInput);
   const deviceMap = new Map<
     string,
     { device: ConnectedDevice; nameScore: number; hasSpecificPort: boolean }
@@ -630,16 +719,9 @@ export function parseHuaweiUserDevInfo(
     const mac = macRaw.toUpperCase().replace(/-/g, ':');
     if (mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') return;
 
-    const is5gToken = (t: string) =>
-      /\b5\s*g(?:hz)?\b|ssid[-_]?[5-8]\b|wlan[-_]?[5-8]\b|wlan2\b|\b11ac\b|\b11ax\b|\b11a\b/i.test(t);
-    const isLanToken = (t: string) =>
-      /\blan[-_]?[1-8]\b|\beth(?:ernet)?[-_]?\d*\b|\bwired\b/i.test(t);
-    const is24gToken = (t: string) =>
-      /2\.4\s*g(?:hz)?|ssid[-_]?[1-4]\b|wlan[-_]?[1-4]\b|\b11n\b|\b11bg\b|\b11b\b|\b11g\b/i.test(t);
-
-    const has5g = is5gToken(portInfo);
-    const has24g = is24gToken(portInfo);
-    const hasLan = isLanToken(portInfo);
+    const has5g = REGEX_5G_PORT.test(portInfo);
+    const has24g = REGEX_24G_PORT.test(portInfo);
+    const hasLan = REGEX_LAN_PORT.test(portInfo);
     const hasSpecificPort = has5g || has24g || hasLan;
     const connectionType: ConnectedDevice['connectionType'] = has5g
       ? 'wifi-5g'
@@ -669,7 +751,10 @@ export function parseHuaweiUserDevInfo(
       }
       if (has5g || (!existing.hasSpecificPort && hasSpecificPort)) {
         existing.device.connectionType = connectionType;
-        existing.device.signalLabel = signalLabel;
+        existing.device.signalLabel =
+          existing.nameScore === 0 && isRandomizedMac(mac)
+            ? `${signalLabel} · MAC عشوائي`
+            : signalLabel;
         existing.hasSpecificPort = hasSpecificPort;
       }
       if (!isBlocked && isOnline && !existing.device.online) {
@@ -726,18 +811,18 @@ export function parseHuaweiUserDevInfo(
       /^InternetGatewayDevice\./i.test(args[0] || '');
     const picked = pickBestDeviceName(args, mac, ip, isUserDevLayout);
     const isOnline = args.some((a) => a.toLowerCase() === 'online' || a.toLowerCase() === 'active');
-    // Skip TR-069 domain paths (args[0] contains "LANDevice" even for 5GHz Wi-Fi clients!)
     const nonDomainArgs = args.filter((a) => !/^InternetGatewayDevice\./i.test(a));
     const portInfo = nonDomainArgs
       .filter((a) =>
-        /ssid|wlan|5\s*g|2\.4\s*g|\blan[-_]?\d+\b|\beth\b|ethernet|wifi|11ac|11ax|11n|11a\b/i.test(a)
+        /ssid|wlan|ath\d+|wl\d+|rai\d*|ra\d+|5\s*g|2\.4\s*g|\blan[-_]?\d+\b|\beth\b|ethernet|wifi|11ac|11ax|11n|11a\b/i.test(
+          a
+        )
       )
       .join(' ');
     upsertDevice(mac, ip, picked.name, picked.score, isOnline, portInfo);
   }
 
-  // Pass 2: Always run explicit key-value & IP+MAC line scan so DHCP/alias objects
-  // from any probed endpoint can upgrade missing/generic hostnames and band info.
+  // Pass 2: Explicit key-value & IP+MAC line scan
   const rowPatterns = [
     {
       regex:
@@ -772,18 +857,74 @@ export function parseHuaweiUserDevInfo(
       }
 
       const isOnline = !/offline|inactive/i.test(snippet);
-      // Strip InternetGatewayDevice.* paths before detecting band/port
       const cleanedSnippet = snippet.replace(/InternetGatewayDevice\.[^\s"',;)]+/gi, ' ');
-      const portInfo = /\b5\s*g(?:hz)?\b|ssid[-_]?[5-8]\b|wlan[-_]?[5-8]\b|wlan2\b|11ac|11ax/i.test(
-        cleanedSnippet
-      )
+      const portInfo = REGEX_5G_PORT.test(cleanedSnippet)
         ? 'SSID5 5G'
-        : /2\.4\s*g(?:hz)?|ssid[-_]?[1-4]\b|wlan[-_]?[1-4]\b/i.test(cleanedSnippet)
+        : REGEX_24G_PORT.test(cleanedSnippet)
         ? 'SSID1 2.4G'
-        : /\blan[-_]?[1-8]\b|\beth(?:ernet)?\b|\bwired\b/i.test(cleanedSnippet)
+        : REGEX_LAN_PORT.test(cleanedSnippet)
         ? 'LAN1'
         : '';
       upsertDevice(mac, ip, chosenName, chosenScore, isOnline, portInfo);
+    }
+  }
+
+  // Pass 3: Enrich existing devices' 2.4G vs 5G band from WLAN associated-device data
+  // (e.g. stAssociatedDevice / AssociatedDevice / wlaninfo.asp / DOM_STA rows that omit IP)
+  const staCtorRegex =
+    /new\s+(?:stAssociatedDevice|AssociatedDevice|stStaInfo|StaInfo|WlanSta|stWlanSta|stWifiSta)\(([\s\S]*?)\)/gi;
+  let staMatch: RegExpExecArray | null;
+  while ((staMatch = staCtorRegex.exec(raw)) !== null) {
+    const args = splitJsArgs(staMatch[1]);
+    const rawMac = args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a));
+    if (!rawMac) continue;
+    const mac = rawMac.toUpperCase().replace(/-/g, ':');
+    const existing = deviceMap.get(mac);
+    if (!existing) continue;
+
+    const domain = args[0] || '';
+    const nonDomain = args.filter((a) => !/^InternetGatewayDevice\./i.test(a)).join(' ');
+    const wlanIdxMatch = domain.match(/WLANConfiguration\.(\d+)/i);
+    const wlanIdx = wlanIdxMatch ? Number(wlanIdxMatch[1]) : 0;
+    const staIs5g = REGEX_5G_PORT.test(nonDomain) || wlanIdx >= 5;
+    const staIs24g = !staIs5g && (REGEX_24G_PORT.test(nonDomain) || (wlanIdx >= 1 && wlanIdx <= 4));
+
+    if (staIs5g) {
+      existing.device.connectionType = 'wifi-5g';
+      existing.device.signalLabel =
+        existing.nameScore === 0 && isRandomizedMac(mac)
+          ? 'Wi-Fi 5GHz · MAC عشوائي'
+          : 'Wi-Fi 5GHz';
+      existing.hasSpecificPort = true;
+    } else if (staIs24g && !existing.hasSpecificPort) {
+      existing.device.connectionType = 'wifi-2.4g';
+      existing.device.signalLabel =
+        existing.nameScore === 0 && isRandomizedMac(mac)
+          ? 'Wi-Fi 2.4GHz · MAC عشوائي'
+          : 'Wi-Fi 2.4GHz';
+      existing.hasSpecificPort = true;
+    }
+  }
+
+  // Also check any MAC lines inside <!-- DOM_STA --> / wlaninfo sections
+  const staSectionMatch = raw.match(/<!--\s*(?:DOM_STA|\/html\/amp\/wlaninfo\/[\s\S]*?)-->([\s\S]*?)(?=<!--|$)/gi);
+  if (staSectionMatch) {
+    const staText = staSectionMatch.join('\n');
+    const lineMacRegex = /[^\n]*?((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})[^\n]*/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = lineMacRegex.exec(staText)) !== null) {
+      const mac = lm[1].toUpperCase().replace(/-/g, ':');
+      const existing = deviceMap.get(mac);
+      if (!existing) continue;
+      const lineClean = lm[0].replace(/InternetGatewayDevice\.[^\s"',;)]+/gi, ' ');
+      if (REGEX_5G_PORT.test(lineClean) || /WLANConfiguration\.[5-8]\b/i.test(lm[0])) {
+        existing.device.connectionType = 'wifi-5g';
+        existing.device.signalLabel =
+          existing.nameScore === 0 && isRandomizedMac(mac)
+            ? 'Wi-Fi 5GHz · MAC عشوائي'
+            : 'Wi-Fi 5GHz';
+        existing.hasSpecificPort = true;
+      }
     }
   }
 
@@ -886,7 +1027,7 @@ export function applyNativeParentalSchedule(
 function firstMatch(text: string, patterns: RegExp[]): string {
   for (const p of patterns) {
     const m = text.match(p);
-    if (m && m[1] && m[1].trim() && m[1].trim() !== '--') {
+    if (m && m[1] && m[1].trim() && m[1].trim() !== '--' && m[1].trim() !== '-') {
       return unescapeJsString(m[1]).trim();
     }
   }
@@ -930,20 +1071,40 @@ function formatUptimeArabic(raw: string): string {
 
 function isPublicIpv4(ip: string): boolean {
   if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return false;
-  if (ip === '0.0.0.0' || ip.startsWith('127.') || ip.startsWith('192.168.') || ip.startsWith('10.')) {
+  if (
+    ip === '0.0.0.0' ||
+    ip.startsWith('127.') ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('10.') ||
+    ip.startsWith('255.') ||
+    ip.startsWith('169.254.')
+  ) {
     return false;
   }
   return true;
 }
 
+function lookupField(fields: Record<string, string>, keys: string[]): string {
+  const entries = Object.entries(fields);
+  for (const key of keys) {
+    const lower = key.toLowerCase();
+    const hit = entries.find(([k]) => k.toLowerCase() === lower);
+    if (hit && hit[1] && hit[1].trim() && hit[1].trim() !== '--' && hit[1].trim() !== '-') {
+      return hit[1].trim();
+    }
+  }
+  return '';
+}
+
 /**
- * Honestly extracts WAN/DSL/DeviceInfo fields across Huawei DN8245V-56 formats:
- * 1) JS key/value pairs & JSON APIs (/api/ntwk/dslinfo, /api/system/deviceinfo)
- * 2) Huawei constructor tuples (new stDeviceInfo, new WanPPP, new WanIP, new stDslInfo)
- * 3) HTML table label/value cells (<td>Downstream ...</td><td>...</td>)
- * Returns '—' when firmware genuinely hides a metric — never invents fake numbers.
+ * Extracts WAN/DSL/DeviceInfo fields across Huawei DN8245V-56 formats:
+ * 1) Decodes Huawei `\xHH` escapes across the entire payload
+ * 2) Dynamically binds `function stDslInfo / WanInfo / WanPPP / stDeviceInfo` parameter names
+ * 3) Matches key/value JS/JSON, rendered DOM text (`<!-- DOM_TEXT -->`), and positional tuples
  */
-export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
+export function parseHuaweiLineStats(rawInput: string, diag?: string): LineStats {
+  const raw = decodeHuaweiEscapes(rawInput);
+
   let model = firstMatch(raw, [
     /ProductName["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
     /DeviceType["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
@@ -966,107 +1127,457 @@ export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
     /ExternalIPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
     /IPv4IPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
     /IPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /(?:WAN\s*IP|IPv4\s*Address|IP\s*Address)\s*[:\t ]+(\d{1,3}(?:\.\d{1,3}){3})/i,
   ]);
   if (wanIp !== '—' && !isPublicIpv4(wanIp)) wanIp = '—';
 
   let dns = firstMatch(raw, [
     /DNSServers["']?\s*[:=]\s*["']([^"']{7,48})["']/i,
     /IPv4PrimaryDNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /IPv4DNS1["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /IPv4DNSServer["']?\s*[:=]\s*["']([^"']{7,48})["']/i,
     /PrimaryDNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
-    /DNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3}(?:,\s*\d{1,3}(?:\.\d{1,3}){3})?)["']/i,
+    /(?:Primary\s*DNS|DNS\s*Servers?)\s*[:\t ]+(\d{1,3}(?:\.\d{1,3}){3}(?:[,\s]+\d{1,3}(?:\.\d{1,3}){3})?)/i,
   ]);
 
   let downRaw = firstMatch(raw, [
     /DownstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /CurrDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /ActualDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /DownstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /DownStreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Downstream\s+(?:Current|Actual|Sync)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
+    /LineRateDown["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Downstream\s+(?:Current|Actual|Sync)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
+    /Current\s+(?:Downstream|Down)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
     /RxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
   ]);
   let upRaw = firstMatch(raw, [
     /UpstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /CurrUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /ActualUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /UpstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /UpStreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Upstream\s+(?:Current|Actual|Sync)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
+    /LineRateUp["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /Upstream\s+(?:Current|Actual|Sync)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
+    /Current\s+(?:Upstream|Up)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
     /TxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
   ]);
   let maxDownRaw = firstMatch(raw, [
     /DownstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /MaxDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /AttainableDownRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Downstream\s+(?:Max|Attainable)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
+    /Downstream\s+(?:Max|Attainable)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
   ]);
   let maxUpRaw = firstMatch(raw, [
     /UpstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /MaxUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /AttainableUpRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Upstream\s+(?:Max|Attainable)\s+Rate[\s\S]{0,80}?(\d{3,7}(?:\.\d+)?)/i,
+    /Upstream\s+(?:Max|Attainable)\s+Rate[^\d\n]{0,30}(\d{3,7}(?:\.\d+)?)/i,
   ]);
   let snrDownDb = firstMatch(raw, [
     /DownstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /DownSnrMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /SNRDown["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Downstream\s+(?:SNR|Noise)\s+Margin[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
+    /Downstream\s+(?:SNR|Noise)\s+Margin[^\d\n]{0,30}(\d{1,3}(?:\.\d+)?)/i,
+    /Line\s+(?:Noise|SNR)\s+Margin\s*(?:\(Downstream\))?[^\d\n]{0,25}(\d{1,3}(?:\.\d+)?)/i,
   ]);
   let snrUpDb = firstMatch(raw, [
     /UpstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /UpSnrMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /SNRUp["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Upstream\s+(?:SNR|Noise)\s+Margin[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
+    /Upstream\s+(?:SNR|Noise)\s+Margin[^\d\n]{0,30}(\d{1,3}(?:\.\d+)?)/i,
   ]);
-  const attenuationDownDb = firstMatch(raw, [
+  let attenuationDownDb = firstMatch(raw, [
     /DownstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /DownAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Downstream\s+(?:Line\s+)?Attenuation[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
+    /Downstream\s+(?:Line\s+)?Attenuation[^\d\n]{0,30}(\d{1,3}(?:\.\d+)?)/i,
   ]);
-  const attenuationUpDb = firstMatch(raw, [
+  let attenuationUpDb = firstMatch(raw, [
     /UpstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
     /UpAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
-    /Upstream\s+(?:Line\s+)?Attenuation[\s\S]{0,80}?(\d{1,3}(?:\.\d+)?)/i,
+    /Upstream\s+(?:Line\s+)?Attenuation[^\d\n]{0,30}(\d{1,3}(?:\.\d+)?)/i,
   ]);
 
-  // Pass 2: Huawei JS constructors (new stDeviceInfo, new WanPPP, new WanIP, new stDslInfo)
-  if (wanIp === '—' || dns === '—') {
-    const wanCtor = /new\s+(?:WanPPP|WanIP|WanInfo|stWanInfo|WanPPPInfo|WanIPInfo)\(([\s\S]*?)\)/g;
-    let wm: RegExpExecArray | null;
-    while ((wm = wanCtor.exec(raw)) !== null) {
-      const args = splitJsArgs(wm[1]);
-      if (wanIp === '—') {
-        const pub = args.find((a) => isPublicIpv4(a));
-        if (pub) wanIp = pub;
+  let crcDown = firstMatch(raw, [
+    /(?:DownstreamCRC|AtucCRCErrors|ATUC_?CRC|CRCDown|Downstream\s*CRC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let crcUp = firstMatch(raw, [
+    /(?:UpstreamCRC|AturCRCErrors|ATUR_?CRC|CRCUp|Upstream\s*CRC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let crcSingle = firstMatch(raw, [
+    /(?:CRCErrors|ShowtimeCRCErrors|CRCError|TotalCRC)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+
+  let fecDown = firstMatch(raw, [
+    /(?:DownstreamFEC|AtucFECErrors|ATUC_?FEC|FECDown|Downstream\s*FEC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let fecUp = firstMatch(raw, [
+    /(?:UpstreamFEC|AturFECErrors|ATUR_?FEC|FECUp|Upstream\s*FEC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let fecSingle = firstMatch(raw, [
+    /(?:FECErrors|FECCorrection|FECError|TotalFEC)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+
+  let hecDown = firstMatch(raw, [
+    /(?:DownstreamHEC|AtucHECErrors|ATUC_?HEC|HECDown|Downstream\s*HEC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let hecUp = firstMatch(raw, [
+    /(?:UpstreamHEC|AturHECErrors|ATUR_?HEC|HECUp|Upstream\s*HEC(?:\s*Errors?)?)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let hecSingle = firstMatch(raw, [
+    /(?:HECErrors|HECError|TotalHEC)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+
+  let esErrors = firstMatch(raw, [
+    /(?:ErroredSecs|ShowtimeErroredSecs|ESErrors)["']?\s*[:=]\s*["']?(\d+)/i,
+  ]);
+  let modulation = firstMatch(raw, [
+    /(?:ModulationType|StandardUsed|XdslMode|LineMode)["']?\s*[:=]\s*["']([^"']{2,32})["']/i,
+  ]);
+
+  // Pass 2: Dynamic Huawei JS constructor binding
+  const dslRecords = extractHuaweiCtorRecords(raw, [
+    'stDslInfo',
+    'DslInfo',
+    'DslInfoSt',
+    'stDslCfg',
+    'stPhyStatus',
+    'stLineStats',
+    'stXdslInfo',
+    'XdslInfo',
+    'DslInterfaceConfig',
+  ]);
+  for (const rec of dslRecords) {
+    if (downRaw === '—') {
+      const v = lookupField(rec.fields, [
+        'DownstreamCurrRate',
+        'CurrDownRate',
+        'DownCurrRate',
+        'ActualDownRate',
+        'DownstreamRate',
+        'LineRateDown',
+      ]);
+      if (v) downRaw = v;
+    }
+    if (upRaw === '—') {
+      const v = lookupField(rec.fields, [
+        'UpstreamCurrRate',
+        'CurrUpRate',
+        'UpCurrRate',
+        'ActualUpRate',
+        'UpstreamRate',
+        'LineRateUp',
+      ]);
+      if (v) upRaw = v;
+    }
+    if (maxDownRaw === '—') {
+      const v = lookupField(rec.fields, [
+        'DownstreamMaxRate',
+        'MaxDownRate',
+        'DownMaxRate',
+        'AttainableDownRate',
+      ]);
+      if (v) maxDownRaw = v;
+    }
+    if (maxUpRaw === '—') {
+      const v = lookupField(rec.fields, [
+        'UpstreamMaxRate',
+        'MaxUpRate',
+        'UpMaxRate',
+        'AttainableUpRate',
+      ]);
+      if (v) maxUpRaw = v;
+    }
+    if (snrDownDb === '—') {
+      const v = lookupField(rec.fields, [
+        'DownstreamNoiseMargin',
+        'DownSnrMargin',
+        'DownMargin',
+        'SNRDown',
+      ]);
+      if (v) snrDownDb = v;
+    }
+    if (snrUpDb === '—') {
+      const v = lookupField(rec.fields, [
+        'UpstreamNoiseMargin',
+        'UpSnrMargin',
+        'UpMargin',
+        'SNRUp',
+      ]);
+      if (v) snrUpDb = v;
+    }
+    if (attenuationDownDb === '—') {
+      const v = lookupField(rec.fields, ['DownstreamAttenuation', 'DownAttenuation']);
+      if (v) attenuationDownDb = v;
+    }
+    if (attenuationUpDb === '—') {
+      const v = lookupField(rec.fields, ['UpstreamAttenuation', 'UpAttenuation']);
+      if (v) attenuationUpDb = v;
+    }
+    if (crcDown === '—') {
+      const v = lookupField(rec.fields, ['DownstreamCRC', 'CRCDown', 'AtucCRCErrors']);
+      if (v) crcDown = v;
+    }
+    if (crcUp === '—') {
+      const v = lookupField(rec.fields, ['UpstreamCRC', 'CRCUp', 'AturCRCErrors']);
+      if (v) crcUp = v;
+    }
+    if (crcSingle === '—') {
+      const v = lookupField(rec.fields, ['CRCErrors', 'ShowtimeCRCErrors', 'CRC']);
+      if (v) crcSingle = v;
+    }
+    if (fecDown === '—') {
+      const v = lookupField(rec.fields, ['DownstreamFEC', 'FECDown', 'AtucFECErrors']);
+      if (v) fecDown = v;
+    }
+    if (fecUp === '—') {
+      const v = lookupField(rec.fields, ['UpstreamFEC', 'FECUp', 'AturFECErrors']);
+      if (v) fecUp = v;
+    }
+    if (fecSingle === '—') {
+      const v = lookupField(rec.fields, ['FECErrors', 'FEC']);
+      if (v) fecSingle = v;
+    }
+    if (hecDown === '—') {
+      const v = lookupField(rec.fields, ['DownstreamHEC', 'HECDown', 'AtucHECErrors']);
+      if (v) hecDown = v;
+    }
+    if (hecUp === '—') {
+      const v = lookupField(rec.fields, ['UpstreamHEC', 'HECUp', 'AturHECErrors']);
+      if (v) hecUp = v;
+    }
+    if (esErrors === '—') {
+      const v = lookupField(rec.fields, ['ErroredSecs', 'ES']);
+      if (v) esErrors = v;
+    }
+    if (modulation === '—') {
+      const v = lookupField(rec.fields, ['ModulationType', 'StandardUsed', 'XdslMode']);
+      if (v) modulation = v;
+    }
+  }
+
+  // Pass 3: Structured dslinfo.asp DOM table rows (`Label | col1 | col2` or `Label\tcol1\tcol2` or <tr><td>)
+  const tableRows: string[][] = [];
+  const pipeLines = raw.split(/\r?\n/);
+  for (const line of pipeLines) {
+    if (line.includes(' | ')) {
+      tableRows.push(line.split(' | ').map((s) => s.trim()).filter(Boolean));
+    } else if (line.includes('\t')) {
+      const cols = line.split('\t').map((s) => s.trim()).filter(Boolean);
+      if (cols.length >= 2) tableRows.push(cols);
+    }
+  }
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch: RegExpExecArray | null;
+  while ((trMatch = trRegex.exec(raw)) !== null) {
+    const cellRegex = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+    const cols: string[] = [];
+    let cm: RegExpExecArray | null;
+    while ((cm = cellRegex.exec(trMatch[1])) !== null) {
+      const txt = cm[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (txt) cols.push(txt);
+    }
+    if (cols.length >= 2) tableRows.push(cols);
+  }
+
+  let upFirstInTable: boolean | null = null;
+  const extractNum = (cell: string): string | null => {
+    const m = cell.match(/-?\d+(?:\.\d+)?/);
+    return m ? m[0] : null;
+  };
+  for (const cols of tableRows) {
+    const rowJoined = cols.join(' ').toLowerCase();
+    if (/upstream/.test(rowJoined) && /downstream/.test(rowJoined)) {
+      const upIdx = cols.findIndex((c) => /upstream/i.test(c));
+      const dnIdx = cols.findIndex((c) => /downstream/i.test(c));
+      if (upIdx >= 0 && dnIdx >= 0 && upIdx !== dnIdx) {
+        upFirstInTable = upIdx < dnIdx;
       }
-      if (dns === '—') {
-        const dnsArg = args.find((a) =>
-          /^\d{1,3}(\.\d{1,3}){3}(,\s*\d{1,3}(\.\d{1,3}){3})?$/.test(a) &&
-          !a.startsWith('0.0.0.0') &&
-          !a.startsWith('192.168.') &&
-          !a.startsWith('255.') &&
-          a !== wanIp
+      continue;
+    }
+
+    const label = cols[0].toLowerCase();
+    if (cols.length >= 3) {
+      const n1 = extractNum(cols[1]);
+      const n2 = extractNum(cols[2]);
+      if (n1 !== null && n2 !== null) {
+        const assignPair = (
+          isRate: boolean,
+          setDown: (v: string) => void,
+          setUp: (v: string) => void
+        ) => {
+          if (upFirstInTable === true) {
+            setUp(n1);
+            setDown(n2);
+          } else if (upFirstInTable === false) {
+            setDown(n1);
+            setUp(n2);
+          } else if (isRate) {
+            const v1 = Number(n1);
+            const v2 = Number(n2);
+            if (v1 >= v2) {
+              setDown(n1);
+              setUp(n2);
+            } else {
+              setUp(n1);
+              setDown(n2);
+            }
+          } else {
+            // Default Huawei dslinfo.asp table order: Upstream | Downstream
+            setUp(n1);
+            setDown(n2);
+          }
+        };
+
+        if (/current\s*rate|actual(?:\s*data)?\s*rate|line\s*rate|sync\s*rate/i.test(label) && !/max|attain/i.test(label)) {
+          assignPair(
+            true,
+            (v) => { if (downRaw === '—') downRaw = v; },
+            (v) => { if (upRaw === '—') upRaw = v; }
+          );
+        } else if (/max(?:\s*attainable)?\s*rate|attainable\s*(?:data\s*)?rate/i.test(label)) {
+          assignPair(
+            true,
+            (v) => { if (maxDownRaw === '—') maxDownRaw = v; },
+            (v) => { if (maxUpRaw === '—') maxUpRaw = v; }
+          );
+        } else if (/snr\s*margin|noise\s*margin|snrm/i.test(label)) {
+          assignPair(
+            false,
+            (v) => { if (snrDownDb === '—') snrDownDb = v; },
+            (v) => { if (snrUpDb === '—') snrUpDb = v; }
+          );
+        } else if (/attenuation/i.test(label)) {
+          assignPair(
+            false,
+            (v) => { if (attenuationDownDb === '—') attenuationDownDb = v; },
+            (v) => { if (attenuationUpDb === '—') attenuationUpDb = v; }
+          );
+        } else if (/\bcrc\b/i.test(label)) {
+          assignPair(
+            false,
+            (v) => { if (crcDown === '—') crcDown = v; },
+            (v) => { if (crcUp === '—') crcUp = v; }
+          );
+        } else if (/\bfec\b/i.test(label)) {
+          assignPair(
+            false,
+            (v) => { if (fecDown === '—') fecDown = v; },
+            (v) => { if (fecUp === '—') fecUp = v; }
+          );
+        } else if (/\bhec\b/i.test(label)) {
+          assignPair(
+            false,
+            (v) => { if (hecDown === '—') hecDown = v; },
+            (v) => { if (hecUp === '—') hecUp = v; }
+          );
+        }
+      }
+    } else if (cols.length === 2) {
+      const val = cols[1];
+      const numVal = extractNum(val);
+      if (modulation === '—' && /modulation|standard|xdsl\s*mode|line\s*mode/i.test(label) && val !== '--') {
+        modulation = val;
+      } else if (numVal !== null) {
+        if (/downstream.*(?:current|actual|line).*rate/i.test(label) && downRaw === '—') downRaw = numVal;
+        else if (/upstream.*(?:current|actual|line).*rate/i.test(label) && upRaw === '—') upRaw = numVal;
+        else if (/downstream.*(?:max|attain).*rate/i.test(label) && maxDownRaw === '—') maxDownRaw = numVal;
+        else if (/upstream.*(?:max|attain).*rate/i.test(label) && maxUpRaw === '—') maxUpRaw = numVal;
+        else if (/downstream.*(?:snr|noise).*margin/i.test(label) && snrDownDb === '—') snrDownDb = numVal;
+        else if (/upstream.*(?:snr|noise).*margin/i.test(label) && snrUpDb === '—') snrUpDb = numVal;
+        else if (/downstream.*attenuation/i.test(label) && attenuationDownDb === '—') attenuationDownDb = numVal;
+        else if (/upstream.*attenuation/i.test(label) && attenuationUpDb === '—') attenuationUpDb = numVal;
+        else if (/downstream.*\bcrc\b/i.test(label) && crcDown === '—') crcDown = numVal;
+        else if (/upstream.*\bcrc\b/i.test(label) && crcUp === '—') crcUp = numVal;
+        else if (/\bcrc\b/i.test(label) && crcSingle === '—') crcSingle = numVal;
+        else if (/downstream.*\bfec\b/i.test(label) && fecDown === '—') fecDown = numVal;
+        else if (/upstream.*\bfec\b/i.test(label) && fecUp === '—') fecUp = numVal;
+        else if (/\bfec\b/i.test(label) && fecSingle === '—') fecSingle = numVal;
+        else if (/downstream.*\bhec\b/i.test(label) && hecDown === '—') hecDown = numVal;
+        else if (/upstream.*\bhec\b/i.test(label) && hecUp === '—') hecUp = numVal;
+        else if (/\bhec\b/i.test(label) && hecSingle === '—') hecSingle = numVal;
+        else if (/(?:errored\s*sec|\bes\b)/i.test(label) && esErrors === '—') esErrors = numVal;
+      }
+    }
+  }
+
+  const wanRecords = extractHuaweiCtorRecords(raw, [
+    'WanPPP',
+    'WanIP',
+    'WanInfo',
+    'WanInfoBak',
+    'stWanInfo',
+    'stWanData',
+    'stWanList',
+    'stWan',
+    'WanPPPInfo',
+    'WanIPInfo',
+    'WanInfoSt',
+  ]);
+  for (const rec of wanRecords) {
+    if (wanIp === '—') {
+      const byField = lookupField(rec.fields, [
+        'ExternalIPAddress',
+        'IPv4IPAddress',
+        'IPAddress',
+        'WanIP',
+      ]);
+      const candidate = byField && isPublicIpv4(byField) ? byField : rec.args.find((a) => isPublicIpv4(a));
+      if (candidate) wanIp = candidate;
+    }
+    if (dns === '—') {
+      const byField = lookupField(rec.fields, [
+        'IPv4PrimaryDNS',
+        'DNSServers',
+        'PrimaryDNS',
+        'IPv4DNS1',
+        'IPv4DNSServer',
+        'IPv4DNSOverrideAllowed',
+      ]);
+      const candidate =
+        (byField && /^\d{1,3}(\.\d{1,3}){3}/.test(byField) ? byField : undefined) ||
+        rec.args.find(
+          (a) =>
+            /^\d{1,3}(\.\d{1,3}){3}(,\s*\d{1,3}(\.\d{1,3}){3})?$/.test(a) &&
+            !a.startsWith('0.0.0.0') &&
+            !a.startsWith('192.168.') &&
+            !a.startsWith('255.') &&
+            a !== wanIp
         );
-        if (dnsArg) dns = dnsArg;
-      }
+      if (candidate) dns = candidate;
     }
   }
 
   if (firmware === '—' || model === '—') {
-    const devCtor = /new\s+(?:stDeviceInfo|DeviceInfo)\(([\s\S]*?)\)/g;
-    let dm: RegExpExecArray | null;
-    while ((dm = devCtor.exec(raw)) !== null) {
-      const args = splitJsArgs(dm[1]);
+    const devRecords = extractHuaweiCtorRecords(raw, ['stDeviceInfo', 'DeviceInfo']);
+    for (const rec of devRecords) {
       if (firmware === '—') {
-        const fw = args.find((a) => /^V\d{3}R\d{3}/i.test(a));
+        const fw = rec.args.find((a) => /^V\d{3}R\d{3}/i.test(a));
         if (fw) firmware = fw;
       }
       if (model === '—') {
-        const md = args.find((a) => /(DN8245|DG8045|HG\d+|EG\d+)/i.test(a));
+        const md = rec.args.find((a) => /(DN8245|DG8045|HG\d+|EG\d+)/i.test(a));
         if (md) model = md;
       }
     }
   }
+
+  const formatCounterSummary = (dn: string, up: string, single: string): string => {
+    if (dn !== '—' && up !== '—') return `↓ ${dn} / ↑ ${up}`;
+    if (dn !== '—') return dn;
+    if (up !== '—') return up;
+    return single;
+  };
+
+  const crcErrors = formatCounterSummary(crcDown, crcUp, crcSingle);
+  const fecErrors = formatCounterSummary(fecDown, fecUp, fecSingle);
+  const hecErrors = formatCounterSummary(hecDown, hecUp, hecSingle);
 
   const hasAnyMetric =
     downRaw !== '—' ||
@@ -1074,10 +1585,20 @@ export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
     wanIp !== '—' ||
     firmware !== '—' ||
     snrDownDb !== '—';
-  const isConnected = wanIp !== '—' || /connected/i.test(raw);
-  const compactSample = !hasAnyMetric && raw.trim()
-    ? `\n--- sample ---\n${raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 420)}`
-    : '';
+  const missingCoreLine = downRaw === '—' || wanIp === '—';
+  const isConnected = wanIp !== '—' || /\bconnected\b/i.test(raw);
+  const dslDomMatch = raw.match(/<!--\s*DOM_TEXT\s+[^\s]*dslinfo[^\s]*\s*-->([\s\S]*?)(?=<!--|$)/i);
+  const dslSampleSource = dslDomMatch ? dslDomMatch[1] : raw;
+  const compactSample =
+    missingCoreLine && dslSampleSource.trim()
+      ? `\n--- sample ---\n${dslSampleSource
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 500)}`
+      : '';
 
   return {
     model: model === '—' ? 'Huawei DN8245V-56' : model,
@@ -1093,6 +1614,11 @@ export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
     snrUpDb: formatDbValue(snrUpDb),
     attenuationDownDb: formatDbValue(attenuationDownDb),
     attenuationUpDb: formatDbValue(attenuationUpDb),
+    crcErrors,
+    fecErrors,
+    hecErrors,
+    esErrors,
+    modulation,
     statusLabel: isConnected
       ? 'متصل بالإنترنت'
       : hasAnyMetric
@@ -1113,53 +1639,175 @@ export function fetchLiveLineStats(): LineStats | null {
   }
 }
 
-export function parseHuaweiWifiInfo(raw: string): WifiNetworkInfo[] {
-  const results: WifiNetworkInfo[] = [];
-  const ctorRegex = /new\s+(?:stWlan|WlanInfo|stWlanInfo|stWifiBasic)\(([\s\S]*?)\)/g;
-  let match: RegExpExecArray | null;
-  while ((match = ctorRegex.exec(raw)) !== null) {
-    const args = splitJsArgs(match[1]);
-    const domain = args[0] || '';
+const REGEX_WIFI_INTERFACE_NAME =
+  /^(?:ath|wl|ra|rai|wlan|apcli|br)\d*(?:\.\d+)?$/i;
+const REGEX_WIFI_NON_SSID =
+  /^(?:InternetGatewayDevice.*|true|false|0|1|auto|none|open|shared|basic|wpa.*|wpa2.*|wpa3.*|psk.*|eap.*|11i|tkip.*|aes.*|both|up|down|disabled|enabled|11[abgnacx]+(?:\/[abgnacx]+)*|b\/g\/n|a\/n\/ac|2\.4g(?:hz)?|5g(?:hz)?|20mhz|40mhz|80mhz|160mhz|ssid\d+|eg|us|cn|eu|gb|de|sa|ae|all|high|medium|low|manual)$/i;
+
+function isValidHumanSsid(candidate: string): boolean {
+  const s = candidate.trim();
+  if (s.length < 2 || s.length > 32) return false;
+  if (REGEX_WIFI_INTERFACE_NAME.test(s)) return false;
+  if (REGEX_WIFI_NON_SSID.test(s)) return false;
+  if (/^\d+$/.test(s)) return false;
+  if (/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(s)) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return false;
+  return true;
+}
+
+export function parseHuaweiWifiInfo(rawInput: string): WifiNetworkInfo[] {
+  const raw = decodeHuaweiEscapes(rawInput);
+  const candidates: WifiNetworkInfo[] = [];
+
+  const records = extractHuaweiCtorRecords(raw, [
+    'stWlan',
+    'stWlanWifi',
+    'stWlanData',
+    'WlanInfo',
+    'stWlanInfo',
+    'stWifiBasic',
+    'stSSID',
+    'stSSIDInfo',
+    'stWlanSSID',
+    'stAp',
+    'WlanBasic',
+    'WlanList',
+  ]);
+
+  for (const rec of records) {
+    const args = rec.args;
+    const fields = rec.fields;
+    const domain = args[0] || fields['domain'] || '';
     const idxMatch = domain.match(/WLANConfiguration\.(\d+)/i);
-    const idx = idxMatch ? Number(idxMatch[1]) : results.length + 1;
-    // Only keep main 2.4GHz (1) and 5GHz (5) or first two SSIDs
-    if (results.some((r) => r.index === idx)) continue;
-    const is5g = idx >= 5 || /5g/i.test(args.join(' '));
+    const idx = idxMatch ? Number(idxMatch[1]) : candidates.length + 1;
+
+    // Resolve human SSID via bound parameter name first, then heuristic fallback skipping ath0/ath2!
+    const fieldSsid = lookupField(fields, [
+      'SSID',
+      'ssid',
+      'SSIDName',
+      'WlanSsid',
+      'Essid',
+    ]);
+    const ifaceName = lookupField(fields, ['Name', 'IfName', 'WlanIfName']) ||
+      args.find((a) => REGEX_WIFI_INTERFACE_NAME.test(a)) ||
+      '';
+    const bandField = lookupField(fields, [
+      'X_HW_RFBand',
+      'RFBand',
+      'Band',
+      'Standard',
+      'RegulatoryDomain',
+    ]);
+    const channelField = lookupField(fields, ['Channel', 'AutoChannelEnable']);
+
     const ssid =
-      args.find(
-        (a, i) =>
-          i > 0 &&
-          a.length >= 2 &&
-          a.length <= 32 &&
-          !/^(InternetGatewayDevice|true|false|0|1|auto|none|open|wpa|tkip|aes|both|up|down|disabled|enabled)/i.test(
-            a
-          ) &&
-          !/^\d+$/.test(a) &&
-          !/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a)
-      ) || '';
+      (fieldSsid && isValidHumanSsid(fieldSsid) ? fieldSsid : '') ||
+      args.find((a, i) => i > 0 && isValidHumanSsid(a)) ||
+      '';
     if (!ssid) continue;
-    const joined = args.join(' ');
-    const hidden = /hide|hidden/i.test(joined) && /"1"|'1'|true/i.test(joined);
-    const security = /wpa3/i.test(joined)
+
+    const joined = `${ifaceName} ${bandField} ${args.join(' ')}`;
+    const chNum = Number(channelField);
+    const hasExplicit24g =
+      /\b2\.4\s*g|ath[01]\b|\bra0\b|\bwl0\b/i.test(`${ifaceName} ${bandField}`) ||
+      (idx >= 1 && idx <= 4 && !/ath[2-9]|5\s*g|11ac|11ax|11a/i.test(joined) && !(Number.isFinite(chNum) && chNum >= 36));
+    const is5g =
+      idx >= 5 ||
+      /5\s*g(?:hz)?|\bath[2-9]\b|\brai\d*\b|\bwl1\b|11ac|11ax|\b11a\b|a\/n\/ac|vht/i.test(joined) ||
+      (Number.isFinite(chNum) && chNum >= 36) ||
+      (!hasExplicit24g && /5g/i.test(ssid));
+
+    const enableField = lookupField(fields, ['Enable', 'X_HW_ServiceEnable', 'Status']);
+    const enabled =
+      enableField === '0' || enableField.toLowerCase() === 'false' || enableField.toLowerCase() === 'disabled'
+        ? false
+        : !/\bdisabled\b/i.test(joined);
+
+    const advField = lookupField(fields, ['SSIDAdvertisementEnabled', 'Hide', 'Hidden']);
+    const hidden =
+      advField === '0' ||
+      advField.toLowerCase() === 'false' ||
+      (/hide|hidden/i.test(joined) && /"1"|'1'|true/i.test(joined));
+
+    const secSource =
+      lookupField(fields, [
+        'BeaconType',
+        'WPAEncryptionModes',
+        'IEEE11iEncryptionModes',
+        'Security',
+      ]) || joined;
+    const security = /wpa3/i.test(secSource)
       ? 'WPA3'
-      : /wpa2|11i/i.test(joined)
+      : /wpaandwpa2|wpa2.*wpa/i.test(secSource)
+      ? 'WPA/WPA2-PSK'
+      : /wpa2|11i/i.test(secSource)
       ? 'WPA2-PSK'
-      : /wpa/i.test(joined)
+      : /wpa/i.test(secSource)
       ? 'WPA-PSK'
+      : /none|basic|open/i.test(secSource) && !/wpa/i.test(secSource)
+      ? 'مفتوحة'
       : 'مشفر';
-    results.push({
+
+    const channel =
+      Number.isFinite(chNum) && chNum > 0 && chNum <= 165 ? `قناة ${chNum}` : 'تلقائي';
+
+    candidates.push({
       index: idx,
       bandLabel: is5g ? 'Wi-Fi 5GHz' : 'Wi-Fi 2.4GHz',
       ssid,
       password: '',
-      enabled: !/disabled/i.test(joined),
+      enabled,
       hidden,
-      channel: 'تلقائي',
+      channel,
       security,
     });
-    if (results.length >= 2) break;
   }
-  return results;
+
+  // Fallback for DOM_WIFI text snapshots if constructors were stripped/empty
+  if (candidates.length === 0) {
+    const domWifiMatch = raw.match(/<!--\s*DOM_WIFI\s*-->([\s\S]*?)(?=<!--|$)/i);
+    if (domWifiMatch) {
+      const domText = domWifiMatch[1];
+      const ssidMatches = Array.from(
+        domText.matchAll(/(?:SSID\s*(?:Name)?|اسم\s*الشبكة)\s*[:\t ]+([^\n\r]{2,32})/gi)
+      );
+      ssidMatches.forEach((sm, i) => {
+        const s = sm[1].trim();
+        if (!isValidHumanSsid(s)) return;
+        const around = domText.slice(Math.max(0, (sm.index ?? 0) - 80), (sm.index ?? 0) + 120);
+        const is5g = i > 0 || /5\s*g/i.test(around) || /5\s*g/i.test(s);
+        candidates.push({
+          index: is5g ? 5 : 1,
+          bandLabel: is5g ? 'Wi-Fi 5GHz' : 'Wi-Fi 2.4GHz',
+          ssid: s,
+          password: '',
+          enabled: !/disabled|off|مقفول/i.test(around),
+          hidden: /hide|hidden|مخف/i.test(around),
+          channel: 'تلقائي',
+          security: /wpa3/i.test(around) ? 'WPA3' : 'WPA2-PSK',
+        });
+      });
+    }
+  }
+
+  // Deduplicate and prefer enabled primary SSIDs for both 2.4GHz and 5GHz
+  const sorted = [...candidates].sort((a, b) => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    return a.index - b.index;
+  });
+
+  const finalResults: WifiNetworkInfo[] = [];
+  const seenKeys = new Set<string>();
+  for (const item of sorted) {
+    const key = `${item.bandLabel}::${item.ssid}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    finalResults.push(item);
+    if (finalResults.length >= 4) break;
+  }
+
+  return finalResults;
 }
 
 export function fetchLiveWifiInfo(): WifiNetworkInfo[] | null {
@@ -1240,3 +1888,56 @@ export async function fetchGithubReleases(repoInput: string): Promise<{
   const totalDownloads = releases.reduce((sum, r) => sum + r.totalDownloads, 0);
   return { releases, totalDownloads };
 }
+
+export interface HttpDebugRecord {
+  method: string;
+  url: string;
+  body: string;
+  code: number;
+  response: string;
+  time: string;
+}
+
+export interface NativeHttpDebugInfo {
+  lastRequest: HttpDebugRecord;
+  lastPost: HttpDebugRecord;
+  lastFailed: HttpDebugRecord;
+}
+
+export interface WlanFilterInspectInfo {
+  ok: boolean;
+  code: number;
+  htmlLength: number;
+  addAction: string;
+  setAction: string;
+  delAction: string;
+  ssids: string;
+  templates: string;
+  addParams: string;
+  inputs: string;
+  selects: string;
+  jsSnippet: string;
+  rawBodyPreview: string;
+  error?: string;
+}
+
+export function fetchNativeLastHttpDebug(): NativeHttpDebugInfo | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.getLastHttpDebug) return null;
+  try {
+    const raw = window.AndroidRouter.getLastHttpDebug();
+    return JSON.parse(raw) as NativeHttpDebugInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function inspectNativeWlanFilterForm(): WlanFilterInspectInfo | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.inspectWlanFilterPage) return null;
+  try {
+    const raw = window.AndroidRouter.inspectWlanFilterPage();
+    return JSON.parse(raw) as WlanFilterInspectInfo;
+  } catch {
+    return null;
+  }
+}
+

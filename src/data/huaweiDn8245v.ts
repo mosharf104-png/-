@@ -280,6 +280,11 @@ export const PREVIEW_LINE_STATS: LineStats = {
   snrUpDb: '12.6',
   attenuationDownDb: '18.5',
   attenuationUpDb: '9.1',
+  crcErrors: '↓ 2 / ↑ 0',
+  fecErrors: '↓ 148 / ↑ 12',
+  hecErrors: '↓ 0 / ↑ 0',
+  esErrors: '1',
+  modulation: 'VDSL2 (17a)',
   statusLabel: 'متصل (VDSL2 — معاينة)',
 };
 

@@ -182,7 +182,7 @@ export function RouterToolsView({
           </button>
         </div>
 
-        {/* Speed & SNR Grid */}
+        {/* Speed, Max Rate, SNR & Attenuation Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="rounded-xl bg-slate-50 p-3.5 flex flex-col justify-between">
             <div className="flex items-center gap-1.5 text-xs text-slate-600">
@@ -192,6 +192,9 @@ export function RouterToolsView({
             <div className="mt-1.5 text-xl font-bold text-slate-900 tabular-nums dir-ltr text-right">
               {lineStats.downSpeedMbps}
               <span className="text-xs font-medium text-slate-500 ml-1">Mbps</span>
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500 tabular-nums dir-ltr text-right">
+              Max: {lineStats.maxDownMbps} Mbps
             </div>
           </div>
 
@@ -204,6 +207,9 @@ export function RouterToolsView({
               {lineStats.upSpeedMbps}
               <span className="text-xs font-medium text-slate-500 ml-1">Mbps</span>
             </div>
+            <div className="mt-1 text-[11px] text-slate-500 tabular-nums dir-ltr text-right">
+              Max: {lineStats.maxUpMbps} Mbps
+            </div>
           </div>
 
           <div className="rounded-xl bg-slate-50 p-3.5 flex flex-col justify-between">
@@ -215,17 +221,53 @@ export function RouterToolsView({
               {lineStats.snrDownDb}
               <span className="text-xs font-medium text-slate-500 ml-1">dB</span>
             </div>
+            <div className="mt-1 text-[11px] text-slate-500 tabular-nums dir-ltr text-right">
+              ↑ {lineStats.snrUpDb} dB
+            </div>
           </div>
 
           <div className="rounded-xl bg-slate-50 p-3.5 flex flex-col justify-between">
             <div className="flex items-center gap-1.5 text-xs text-slate-600">
               <Gauge className="w-3.5 h-3.5 text-amber-700" aria-hidden="true" />
-              <span className="whitespace-nowrap">أقصى سرعة خط</span>
+              <span className="whitespace-nowrap">توهين الخط (Attn)</span>
             </div>
             <div className="mt-1.5 text-xl font-bold text-slate-900 tabular-nums dir-ltr text-right">
-              {lineStats.maxDownMbps}
-              <span className="text-xs font-medium text-slate-500 ml-1">Mbps</span>
+              {lineStats.attenuationDownDb}
+              <span className="text-xs font-medium text-slate-500 ml-1">dB</span>
             </div>
+            <div className="mt-1 text-[11px] text-slate-500 tabular-nums dir-ltr text-right">
+              ↑ {lineStats.attenuationUpDb} dB
+            </div>
+          </div>
+        </div>
+
+        {/* Error Counters Row (CRC / FEC / HEC / ES) */}
+        <div className="pt-2 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div>
+            <span className="text-slate-400 block mb-0.5">أخطاء CRC</span>
+            <span className="font-mono font-semibold text-slate-800 dir-ltr inline-block tabular-nums">
+              {lineStats.crcErrors || '—'}
+            </span>
+          </div>
+          <div>
+            <span className="text-slate-400 block mb-0.5">تصحيح FEC</span>
+            <span className="font-mono font-semibold text-slate-800 dir-ltr inline-block tabular-nums">
+              {lineStats.fecErrors || '—'}
+            </span>
+          </div>
+          <div>
+            <span className="text-slate-400 block mb-0.5">أخطاء HEC</span>
+            <span className="font-mono font-semibold text-slate-800 dir-ltr inline-block tabular-nums">
+              {lineStats.hecErrors || '—'}
+            </span>
+          </div>
+          <div>
+            <span className="text-slate-400 block mb-0.5">التعديل / ES</span>
+            <span className="font-mono font-semibold text-slate-800 dir-ltr inline-block tabular-nums">
+              {lineStats.modulation && lineStats.modulation !== '—'
+                ? lineStats.modulation
+                : lineStats.esErrors || '—'}
+            </span>
           </div>
         </div>
 

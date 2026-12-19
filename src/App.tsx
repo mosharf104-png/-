@@ -194,13 +194,17 @@ export default function App() {
     loadSchedules()
   );
   const [diagnosticText, setDiagnosticText] = useState<string | null>(null);
+  const [accountPrivilege, setAccountPrivilege] = useState<{
+    level: string;
+    isAdmin: boolean;
+  } | null>(null);
   const [commandLog, setCommandLog] = useState<CommandLogEntry[]>([]);
 
   const appVersion = useMemo(() => {
     try {
-      return window.AndroidRouter?.getVersionName?.() || '3.1.0';
+      return window.AndroidRouter?.getVersionName?.() || '3.2.0';
     } catch {
-      return '3.1.0';
+      return '3.2.0';
     }
   }, []);
 
@@ -323,9 +327,22 @@ export default function App() {
       setSelfLocalIp(getNativeLocalIp());
       setLineStats(EMPTY_LIVE_LINE_STATS);
       setWifiNetworks([]);
+      if (result.privilegeLevel !== undefined) {
+        setAccountPrivilege({
+          level: result.privilegeLevel,
+          isAdmin: result.isAdmin !== false,
+        });
+        const loginSpec = buildLoginRequestSpec(normalized);
+        loginSpec.statusNote = `الصلاحية المقروءة: ${result.privilegeLevel || (result.isAdmin === false ? 'محدود' : 'Admin')}`;
+        pushLog(loginSpec);
+      } else {
+        setAccountPrivilege(null);
+      }
       const count = await loadLiveDevicesList(normalized.proxyUrl);
       loadLiveLineAndWifi();
-      if (count !== null && count > 0) {
+      if (result.isAdmin === false && result.privilegeLevel) {
+        setToast(`تنبيه: حسابك (${result.privilegeLevel}) ليس Admin كامل.`);
+      } else if (count !== null && count > 0) {
         setToast(`تم الاتصال بالراوتر وجلب ${count} جهاز فعلي!`);
       } else if (count === 0) {
         setToast(
@@ -335,6 +352,7 @@ export default function App() {
         setToast(result.message);
       }
     } else {
+      setAccountPrivilege(null);
       setLoginError(result.message);
     }
     setLoginLoading(false);
@@ -858,6 +876,14 @@ export default function App() {
             </div>
           )}
 
+          {mode === 'live' && accountPrivilege && !accountPrivilege.isAdmin && (
+            <div className="mb-4 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+              <strong>تنبيه صلاحية الحساب:</strong> الحساب المتصل حالياً مستواه{' '}
+              <span className="font-mono font-semibold">{accountPrivilege.level}</span> وليس صلاحية
+              مدير كاملة (Admin)، لذلك قد يرفض الراوتر أوامر النظام المحمية مثل إعادة التشغيل أو بعض تعديلات الأمان.
+            </div>
+          )}
+
           {toast && (
             <div
               role="status"
@@ -930,7 +956,7 @@ export default function App() {
           )}
 
           {activeView === 'more' && (
-            <MoreView commandLog={commandLog} appVersion={appVersion} />
+            <MoreView commandLog={commandLog} appVersion={appVersion} mode={mode} />
           )}
         </main>
       </div>
