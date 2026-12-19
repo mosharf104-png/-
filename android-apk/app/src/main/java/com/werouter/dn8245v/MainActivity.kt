@@ -529,8 +529,8 @@ class MainActivity : AppCompatActivity() {
                 wifiConnected = true
                 val props = cm.getLinkProperties(activeNet)
                 props?.routes?.forEach { route ->
-                    val gw = route.gateway?.hostAddress
-                    val gwStr: String? = if (gw is String) gw else gw?.toString()
+                    val addr = route.gateway
+                    val gwStr = addr?.hostAddress
                     if (!gwStr.isNullOrBlank() && gwStr.split(".").size == 4 && !gwStr.startsWith("0.")) {
                         gatewayIp = gwStr
                     }
@@ -542,8 +542,8 @@ class MainActivity : AppCompatActivity() {
                         wifiConnected = true
                         val props = cm.getLinkProperties(net)
                         props?.routes?.forEach { route ->
-                            val gw = route.gateway?.hostAddress
-                            val gwStr: String? = if (gw is String) gw else gw?.toString()
+                            val addr = route.gateway
+                            val gwStr = addr?.hostAddress
                             if (!gwStr.isNullOrBlank() && gwStr.split(".").size == 4 && !gwStr.startsWith("0.")) {
                                 gatewayIp = gwStr
                             }
