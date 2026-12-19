@@ -1245,11 +1245,11 @@ class MainActivity : AppCompatActivity() {
             (!hasWinLoc || jsRedirectsToMainWithSid) &&
             (setSidNew || hasSid || redirectsToMain || jsRedirectsToMainWithSid)
 
-        // Fallback to /login.cgi if this endpoint returned 404/405 or didn't set a session cookie and didn't report an error
+        // Fallback to alternate endpoint (/login.cgi <-> /asp/Login.asp) if this endpoint returned 403/404/405 or didn't set a session cookie and didn't report an auth error
         val shouldTryAlternateEndpoint = !succeeded &&
             !setSidNew &&
             !hasErrQuery &&
-            (errText.isEmpty() || meta.code == 404 || meta.code == 405)
+            (errText.isEmpty() || meta.code == 403 || meta.code == 404 || meta.code == 405)
 
         return Triple(succeeded, errText, shouldTryAlternateEndpoint)
     }
@@ -1264,28 +1264,83 @@ class MainActivity : AppCompatActivity() {
         routerScheme = scheme
         cookieJar.clear()
 
-        // 1. Touch login page cleanly to acquire any initial language/session cookies
-        try {
-            val initMeta = routerRequestWithMeta("/asp/Login.asp", "GET", null, scheme, "/", 3000, 4500)
-            trace.append("GET ").append(scheme).append("://").append(routerHost).append("/asp/Login.asp -> ")
-                .append(initMeta.code)
-                .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
-            if (scheme == "http" && isJsSslRedirectStub(initMeta)) {
-                trace.append("HTTP returned SSLPort JS redirect -> switching to HTTPS\n")
-                lastLoginTrace = trace.toString()
-                throw IllegalStateException("REDIRECT_TO_HTTPS")
+        // 1. Touch the real login entry page ('/' first, then '/login.asp', then '/asp/Login.asp')
+        // so we acquire initial cookies, proper Referer, and detect exact form action (/login.cgi vs /asp/Login.asp)
+        var loginPagePath = "/"
+        var loginPageHtml = ""
+        for (candidatePage in listOf("/", "/login.asp", "/asp/Login.asp")) {
+            try {
+                var currentPath = candidatePage
+                var initMeta = routerRequestWithMeta(currentPath, "GET", null, scheme, "/", 3000, 4500)
+                var hops = 0
+                while (initMeta.code in 301..303 && !initMeta.location.isNullOrBlank() && hops < 2) {
+                    val loc = initMeta.location!!
+                    if (scheme == "http" && loc.startsWith("https://", ignoreCase = true)) {
+                        throw IllegalStateException("REDIRECT_TO_HTTPS")
+                    }
+                    val nextPath = if (loc.startsWith("http", true)) {
+                        Uri.parse(loc).encodedPath ?: "/"
+                    } else if (loc.startsWith("/")) {
+                        loc
+                    } else {
+                        "/$loc"
+                    }
+                    currentPath = nextPath
+                    initMeta = routerRequestWithMeta(currentPath, "GET", null, scheme, "/", 3000, 4500)
+                    hops++
+                }
+                if (scheme == "http" && isJsSslRedirectStub(initMeta)) {
+                    trace.append("HTTP returned SSLPort JS redirect -> switching to HTTPS\n")
+                    lastLoginTrace = trace.toString()
+                    throw IllegalStateException("REDIRECT_TO_HTTPS")
+                }
+                trace.append("GET ").append(scheme).append("://").append(routerHost).append(currentPath)
+                    .append(" -> ").append(initMeta.code)
+                    .append(" len=").append(initMeta.body.length)
+                    .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
+                if (initMeta.code in 200..299 && initMeta.body.isNotBlank()) {
+                    loginPagePath = currentPath
+                    loginPageHtml = initMeta.body
+                    break
+                }
+            } catch (e: IllegalStateException) {
+                if (e.message == "REDIRECT_TO_HTTPS") throw e
+                trace.append("GET ").append(candidatePage).append(" -> ERR: ").append(e.message).append("\n")
+            } catch (e: Exception) {
+                trace.append("GET ").append(candidatePage).append(" -> ERR: ").append(e.message).append("\n")
             }
-        } catch (e: IllegalStateException) {
-            if (e.message == "REDIRECT_TO_HTTPS") throw e
-            trace.append("GET /asp/Login.asp -> ERR: ").append(e.message).append("\n")
-        } catch (e: Exception) {
-            trace.append("GET /asp/Login.asp -> ERR: ").append(e.message).append("\n")
         }
+
+        val detectedActionRaw = Regex(
+            """(?:action\s*=|setAction\s*\(\s*|SubmitForm\s*\(\s*)["']/?([^"'\s)]*(?:login\.cgi|Login\.asp))["']""",
+            RegexOption.IGNORE_CASE
+        ).find(loginPageHtml)?.groupValues?.get(1)
+        val detectedAction = detectedActionRaw?.let { if (it.startsWith("/")) it else "/$it" }
+        val hasLoginCgiHint = detectedAction?.contains("login.cgi", true) == true ||
+            loginPageHtml.contains("login.cgi", ignoreCase = true)
+        val endpointsToTry = when {
+            detectedAction != null && detectedAction.contains("Login.asp", true) ->
+                listOf(detectedAction, "/login.cgi")
+            detectedAction != null && detectedAction.contains("login.cgi", true) ->
+                listOf(detectedAction, "/asp/Login.asp")
+            hasLoginCgiHint || loginPagePath == "/" ->
+                listOf("/login.cgi", "/asp/Login.asp")
+            else ->
+                listOf("/asp/Login.asp", "/login.cgi")
+        }.distinct()
+        trace.append("loginPage=").append(loginPagePath)
+            .append(" detectedAction=").append(detectedAction ?: "auto")
+            .append(" order=").append(endpointsToTry.joinToString(" -> ")).append("\n")
 
         val b64Pass = Base64.encodeToString(password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
 
         fun attemptEndpoint(endpoint: String): Triple<Boolean, String, Boolean> {
-            val randMeta = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, "/asp/Login.asp", 3500, 5000)
+            // Standard Huawei login JS sets Cookie=body:Language:english:id=-1 before submitting /login.cgi
+            if (endpoint.contains("login.cgi", true) && !cookieJar.containsKey("Cookie")) {
+                cookieJar["Cookie"] = "body:Language:english:id=-1"
+            }
+
+            val randMeta = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, loginPagePath, 3500, 5000)
             if (scheme == "http" && isJsSslRedirectStub(randMeta)) {
                 trace.append("GET /asp/GetRandCount.asp returned SSLPort JS redirect -> switching to HTTPS\n")
                 lastLoginTrace = trace.toString()
@@ -1320,7 +1375,7 @@ class MainActivity : AppCompatActivity() {
             ).joinToString("&")
 
             val hadSidBefore = hasActiveSidCookie()
-            val postMeta = routerRequestWithMeta(endpoint, "POST", formBody, scheme, "/asp/Login.asp", 4500, 6000)
+            val postMeta = routerRequestWithMeta(endpoint, "POST", formBody, scheme, loginPagePath, 4500, 6000)
             if (scheme == "http" && isJsSslRedirectStub(postMeta)) {
                 trace.append("POST ").append(endpoint).append(" returned SSLPort JS redirect -> switching to HTTPS\n")
                 lastLoginTrace = trace.toString()
@@ -1355,7 +1410,10 @@ class MainActivity : AppCompatActivity() {
                     Thread.sleep(450L)
                 } catch (_: InterruptedException) {
                 }
-                val retryRand = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, "/asp/Login.asp", 3500, 5000)
+                if (endpoint.contains("login.cgi", true) && !cookieJar.containsKey("Cookie")) {
+                    cookieJar["Cookie"] = "body:Language:english:id=-1"
+                }
+                val retryRand = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, loginPagePath, 3500, 5000)
                 val retryToken = retryRand.body.replace("\uFEFF", "").trim()
                 val retryBody = listOf(
                     "UserName=" + URLEncoder.encode(username, "UTF-8"),
@@ -1363,7 +1421,7 @@ class MainActivity : AppCompatActivity() {
                     "Language=english",
                     "x.X_HW_Token=" + URLEncoder.encode(retryToken, "UTF-8")
                 ).joinToString("&")
-                val retryMeta = routerRequestWithMeta(endpoint, "POST", retryBody, scheme, "/asp/Login.asp", 4500, 6000)
+                val retryMeta = routerRequestWithMeta(endpoint, "POST", retryBody, scheme, loginPagePath, 4500, 6000)
                 val retryCookies = retryMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
                 trace.append("RETRY POST ").append(endpoint).append(" -> ").append(retryMeta.code)
                     .append(" setCookie=[").append(retryCookies).append("]\n")
@@ -1381,13 +1439,15 @@ class MainActivity : AppCompatActivity() {
             return Triple(ok, errText, tryAlt)
         }
 
-        // Primary: POST /asp/Login.asp (exact router flow); fallback to /login.cgi ONLY if /asp/Login.asp returned 404/405 or static login form
-        var (ok, errText, tryAlt) = attemptEndpoint("/asp/Login.asp")
-        if (!ok && tryAlt) {
-            trace.append("/asp/Login.asp did not handle POST -> trying /login.cgi\n")
-            val alt = attemptEndpoint("/login.cgi")
-            ok = alt.first
-            if (alt.second.isNotEmpty()) errText = alt.second
+        var ok = false
+        var errText = ""
+        for ((idx, endpoint) in endpointsToTry.withIndex()) {
+            val attempt = attemptEndpoint(endpoint)
+            ok = attempt.first
+            errText = attempt.second
+            val tryAlt = attempt.third
+            if (ok || !tryAlt || idx == endpointsToTry.lastIndex) break
+            trace.append(endpoint).append(" returned non-auth rejection -> trying ").append(endpointsToTry[idx + 1]).append("\n")
         }
 
         lastLoginTrace = trace.toString()
