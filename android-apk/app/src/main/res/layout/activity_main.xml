@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="@color/canvas"
-    android:fitsSystemWindows="true"
     android:layoutDirection="rtl">
 
     <!-- Login Container -->
@@ -12,7 +12,8 @@
         android:id="@+id/loginContainer"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:fillViewport="true">
+        android:fillViewport="true"
+        android:background="@color/canvas">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -26,7 +27,7 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:background="@color/surface"
-                android:padding="20dp">
+                android:padding="22dp">
 
                 <TextView
                     android:layout_width="match_parent"
@@ -124,7 +125,8 @@
                     android:text="دخول وفتح الراوتر داخل التطبيق"
                     android:textColor="@color/surface"
                     android:textSize="14sp"
-                    android:textStyle="bold" />
+                    android:textStyle="bold"
+                    android:textAllCaps="false" />
 
                 <TextView
                     android:layout_width="match_parent"
@@ -146,45 +148,69 @@
         android:orientation="vertical"
         android:visibility="gone">
 
-        <!-- Top Compact Bar -->
+        <!-- Top Plum Header (receives top status bar inset padding) -->
         <LinearLayout
+            android:id="@+id/topBar"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
+            android:layout_height="wrap_content"
+            android:minHeight="54dp"
             android:background="@color/we_plum"
             android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:paddingHorizontal="10dp">
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="6dp">
 
             <TextView
                 android:id="@+id/txtHeaderTitle"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="راوتر WE — 192.168.1.1"
+                android:text="192.168.1.1"
                 android:textColor="@color/surface"
-                android:textSize="14sp"
+                android:textSize="15sp"
                 android:textStyle="bold"
+                android:textDirection="ltr"
+                android:gravity="start"
                 android:maxLines="1"
                 android:ellipsize="end" />
 
             <Button
-                android:id="@+id/btnRefresh"
+                android:id="@+id/btnProtocol"
+                style="?android:attr/borderlessButtonStyle"
                 android:layout_width="wrap_content"
                 android:layout_height="40dp"
-                android:backgroundTint="@color/we_plum_dark"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
+                android:text="HTTP"
+                android:textColor="@color/surface"
+                android:textSize="12sp"
+                android:textAllCaps="false" />
+
+            <Button
+                android:id="@+id/btnRefresh"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
                 android:text="تحديث"
                 android:textColor="@color/surface"
-                android:textSize="12sp" />
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:textAllCaps="false" />
 
             <Button
                 android:id="@+id/btnSettings"
+                style="?android:attr/borderlessButtonStyle"
                 android:layout_width="wrap_content"
                 android:layout_height="40dp"
-                android:layout_marginStart="6dp"
-                android:backgroundTint="@color/we_plum_dark"
+                android:minWidth="0dp"
+                android:paddingHorizontal="10dp"
                 android:text="الدخول"
                 android:textColor="@color/surface"
-                android:textSize="12sp" />
+                android:textSize="13sp"
+                android:textStyle="bold"
+                android:textAllCaps="false" />
         </LinearLayout>
 
         <ProgressBar
@@ -193,16 +219,24 @@
             android:layout_width="match_parent"
             android:layout_height="3dp"
             android:max="100"
+            android:progressTint="@color/we_plum"
             android:visibility="gone" />
 
         <WebView
             android:id="@+id/routerWebView"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1"
+            android:background="@color/surface" />
 
-        <!-- Quick Router Shortcuts Bar -->
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/line" />
+
+        <!-- Bottom Shortcut Bar (receives bottom gesture bar inset padding) -->
         <HorizontalScrollView
+            android:id="@+id/bottomBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@color/surface"
@@ -213,54 +247,74 @@
                 android:layout_height="52dp"
                 android:orientation="horizontal"
                 android:gravity="center_vertical"
-                android:paddingHorizontal="8dp">
+                android:paddingHorizontal="6dp">
 
                 <Button
                     android:id="@+id/btnNavHome"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="الرئيسية"
-                    android:textSize="12sp" />
+                    android:textColor="@color/we_plum"
+                    android:textStyle="bold"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/btnNavDevices"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="الأجهزة"
-                    android:textSize="12sp" />
+                    android:textColor="@color/ink"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/btnNavBlock"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="حظر MAC"
-                    android:textSize="12sp" />
+                    android:textColor="@color/ink"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/btnNavSchedule"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="الجدول الزمني"
-                    android:textSize="12sp" />
+                    android:textColor="@color/ink"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/btnNavQos"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="QoS"
-                    android:textSize="12sp" />
+                    android:textColor="@color/ink"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/btnNavWan"
+                    style="?android:attr/borderlessButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="40dp"
+                    android:layout_height="44dp"
+                    android:paddingHorizontal="12dp"
                     android:text="بيانات الخط"
-                    android:textSize="12sp" />
+                    android:textColor="@color/ink"
+                    android:textSize="13sp"
+                    android:textAllCaps="false" />
             </LinearLayout>
         </HorizontalScrollView>
     </LinearLayout>
