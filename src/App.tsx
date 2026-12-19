@@ -274,6 +274,7 @@ export default function App() {
     }
     if (res) {
       const diagOut = [
+        res.error,
         res.diag,
         res.sampleSnippet ? `--- sample ---\n${res.sampleSnippet}` : '',
       ]
@@ -290,11 +291,13 @@ export default function App() {
           }),
           action: 'فحص مسارات قراءة الأجهزة',
           method: 'GET',
-          url: `http://${credentials.host}/html/bbsp/...`,
+          url: `https://${credentials.host}/html/bbsp/...`,
           body: diagOut,
-          statusNote: 'لم تُطابق البيانات صيغة الأجهزة المعروفة — راجع المخرجات.',
+          statusNote:
+            res.error || 'لم تُطابق البيانات صيغة الأجهزة المعروفة — راجع المخرجات.',
         });
       }
+      if (res.error) setToast(res.error);
       setRawDevices([]);
       return 0;
     }

@@ -58,7 +58,7 @@ class MainActivity : AppCompatActivity() {
     private var engineWebView: WebView? = null
 
     private var routerHost: String = "192.168.1.1"
-    private var routerScheme: String = "http"
+    private var routerScheme: String = "https"
     private var lastUsername: String = "admin"
     private var lastPassword: String = ""
     private var rawAutoFilled: Boolean = false
@@ -655,7 +655,7 @@ class MainActivity : AppCompatActivity() {
                     3000,
                     4000
                 )
-                if (code in 200..299) {
+                if (code in 200..299 && !containsWindowLocation(body)) {
                     val cleaned = body.replace("\uFEFF", "").trim()
                     if (cleaned.matches(Regex("""^[0-9a-fA-F]{16,128}$"""))) {
                         out.add(cleaned)
@@ -1198,19 +1198,24 @@ class MainActivity : AppCompatActivity() {
             (it.contains("sid", ignoreCase = true) && !cookieJar[it].isNullOrBlank())
     }
 
+    private fun containsWindowLocation(body: String): Boolean =
+        body.contains("window.location", ignoreCase = true)
+
+    private fun isJsSslRedirectStub(meta: HttpResponseMeta): Boolean {
+        if (meta.location?.startsWith("https://", ignoreCase = true) == true) return true
+        val b = meta.body
+        return (b.contains("SSLPort") && b.contains("SSLHostIp") && b.contains("https://", ignoreCase = true)) ||
+            Regex("""window\.location\s*=\s*["']https://""", RegexOption.IGNORE_CASE).containsMatchIn(b)
+    }
+
     private fun evaluateLoginAttempt(meta: HttpResponseMeta, hadSidBefore: Boolean): Triple<Boolean, String, Boolean> {
         val loc = meta.location ?: ""
-        val errText = extractRouterLoginError(meta.code, meta.body, meta.location)
+        var errText = extractRouterLoginError(meta.code, meta.body, meta.location)
         val bodyLower = meta.body.lowercase()
         val hasErrQuery = loc.contains("err=", ignoreCase = true) || bodyLower.contains("err=")
         val redirectsToMain = meta.code in 301..303 &&
             (loc.contains("index.asp", true) || loc.contains("frame.asp", true) || loc.contains("mainpage.asp", true)) &&
             !hasErrQuery
-        val jsRedirectsToMain = (bodyLower.contains("index.asp") || bodyLower.contains("frame.asp") || bodyLower.contains("mainpage.asp")) &&
-            (bodyLower.contains("location") || bodyLower.contains("href")) &&
-            !bodyLower.contains("txt_password") &&
-            !hasErrQuery &&
-            errText.isEmpty()
 
         val setSidNew = meta.setCookies.any { sc ->
             val pair = sc.substringBefore(";").trim()
@@ -1221,15 +1226,30 @@ class MainActivity : AppCompatActivity() {
         val hasSid = setSidNew || (!hadSidBefore && hasActiveSidCookie())
         val explicitLoginFormReturned = Regex("""id=["']txt_Password["']|name=["']PassWord["']""", RegexOption.IGNORE_CASE)
             .containsMatchIn(meta.body)
+        val hasWinLoc = containsWindowLocation(meta.body)
+        val jsRedirectsToMainWithSid = setSidNew &&
+            (bodyLower.contains("index.asp") || bodyLower.contains("frame.asp") || bodyLower.contains("mainpage.asp")) &&
+            !bodyLower.contains("sslport") &&
+            !bodyLower.contains("txt_password") &&
+            !hasErrQuery &&
+            errText.isEmpty()
+
+        // Any response containing window.location (without a genuine sid redirect to mainpage) is a redirect/error, never success!
+        if (hasWinLoc && !jsRedirectsToMainWithSid && errText.isEmpty()) {
+            errText = "أعاد الراوتر صفحة تحويل (window.location) بدل إتمام تسجيل الدخول"
+        }
 
         val succeeded = !hasErrQuery &&
             errText.isEmpty() &&
             !explicitLoginFormReturned &&
-            (setSidNew || hasSid || redirectsToMain || jsRedirectsToMain)
+            (!hasWinLoc || jsRedirectsToMainWithSid) &&
+            (setSidNew || hasSid || redirectsToMain || jsRedirectsToMainWithSid)
 
-        // Check if this endpoint simply wasn't the POST handler (e.g. /asp/Login.asp returned 404/405 or static login page with no error & no sid)
+        // Fallback to /login.cgi if this endpoint returned 404/405 or didn't set a session cookie and didn't report an error
         val shouldTryAlternateEndpoint = !succeeded &&
-            (meta.code == 404 || meta.code == 405 || (!setSidNew && !hasErrQuery && errText.isEmpty() && explicitLoginFormReturned))
+            !setSidNew &&
+            !hasErrQuery &&
+            (errText.isEmpty() || meta.code == 404 || meta.code == 405)
 
         return Triple(succeeded, errText, shouldTryAlternateEndpoint)
     }
@@ -1237,18 +1257,22 @@ class MainActivity : AppCompatActivity() {
     private fun executeSingleLoginFlow(
         scheme: String,
         username: String,
-        password: String
+        password: String,
+        tracePrefix: String = ""
     ): Triple<Boolean, String, String> {
-        val trace = StringBuilder()
+        val trace = StringBuilder(tracePrefix)
         routerScheme = scheme
         cookieJar.clear()
 
         // 1. Touch login page cleanly to acquire any initial language/session cookies
         try {
             val initMeta = routerRequestWithMeta("/asp/Login.asp", "GET", null, scheme, "/", 3000, 4500)
-            trace.append("GET /asp/Login.asp -> ").append(initMeta.code)
+            trace.append("GET ").append(scheme).append("://").append(routerHost).append("/asp/Login.asp -> ")
+                .append(initMeta.code)
                 .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
-            if (scheme == "http" && initMeta.location?.startsWith("https://", ignoreCase = true) == true) {
+            if (scheme == "http" && isJsSslRedirectStub(initMeta)) {
+                trace.append("HTTP returned SSLPort JS redirect -> switching to HTTPS\n")
+                lastLoginTrace = trace.toString()
                 throw IllegalStateException("REDIRECT_TO_HTTPS")
             }
         } catch (e: IllegalStateException) {
@@ -1262,10 +1286,31 @@ class MainActivity : AppCompatActivity() {
 
         fun attemptEndpoint(endpoint: String): Triple<Boolean, String, Boolean> {
             val randMeta = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, "/asp/Login.asp", 3500, 5000)
+            if (scheme == "http" && isJsSslRedirectStub(randMeta)) {
+                trace.append("GET /asp/GetRandCount.asp returned SSLPort JS redirect -> switching to HTTPS\n")
+                lastLoginTrace = trace.toString()
+                throw IllegalStateException("REDIRECT_TO_HTTPS")
+            }
             val randToken = randMeta.body.replace("\uFEFF", "").trim()
             trace.append("GET /asp/GetRandCount.asp -> ").append(randMeta.code)
                 .append(" tokenLen=").append(randToken.length)
                 .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
+
+            if (containsWindowLocation(randMeta.body) || randToken.startsWith("<") || randToken.length > 256) {
+                lastLoginMethod = "GET"
+                lastLoginUrl = "$scheme://$routerHost/asp/GetRandCount.asp"
+                lastLoginBody = ""
+                lastLoginCode = randMeta.code
+                lastLoginResponse = "Redirect/HTML returned instead of token:\n\n${randMeta.body.take(4000)}"
+                lastLoginTime = nowTimeStr()
+                trace.append("REJECTED GetRandCount.asp (contains window.location or HTML redirect instead of token)\n")
+                lastLoginTrace = trace.toString()
+                return Triple(
+                    false,
+                    "استجاب الراوتر بصفحة تحويل (window.location) بدل رمز الدخول من /asp/GetRandCount.asp",
+                    false
+                )
+            }
 
             val formBody = listOf(
                 "UserName=" + URLEncoder.encode(username, "UTF-8"),
@@ -1276,6 +1321,11 @@ class MainActivity : AppCompatActivity() {
 
             val hadSidBefore = hasActiveSidCookie()
             val postMeta = routerRequestWithMeta(endpoint, "POST", formBody, scheme, "/asp/Login.asp", 4500, 6000)
+            if (scheme == "http" && isJsSslRedirectStub(postMeta)) {
+                trace.append("POST ").append(endpoint).append(" returned SSLPort JS redirect -> switching to HTTPS\n")
+                lastLoginTrace = trace.toString()
+                throw IllegalStateException("REDIRECT_TO_HTTPS")
+            }
             val cookieSummary = postMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
             trace.append("POST ").append(endpoint).append(" -> ").append(postMeta.code)
                 .append(" loc=").append(postMeta.location ?: "-")
@@ -1582,17 +1632,18 @@ class MainActivity : AppCompatActivity() {
                 var routerErrText = ""
                 var networkErr = ""
 
-                // Try HTTP first; only try HTTPS if HTTP threw a connection/network exception (or redirected to https)
+                // Always use HTTPS first (router redirects HTTP -> https://...:443); fallback to HTTP only if HTTPS fails at socket/TLS level
                 try {
-                    val (ok, errText, _) = executeSingleLoginFlow("http", lastUsername, password)
-                    connected = ok
-                    routerErrText = errText
+                    val (okHttps, errHttps, _) = executeSingleLoginFlow("https", lastUsername, password)
+                    connected = okHttps
+                    routerErrText = errHttps
                 } catch (e: Exception) {
+                    val prefix = "https://${routerHost} network error (${e.message}) -> trying http\n"
                     networkErr = e.message ?: "خطأ شبكة"
                     try {
-                        val (okHttps, errHttps, _) = executeSingleLoginFlow("https", lastUsername, password)
-                        connected = okHttps
-                        routerErrText = errHttps
+                        val (okHttp, errHttp, _) = executeSingleLoginFlow("http", lastUsername, password, prefix)
+                        connected = okHttp
+                        routerErrText = errHttp
                         networkErr = ""
                     } catch (e2: Exception) {
                         networkErr = e2.message ?: networkErr
@@ -1681,9 +1732,15 @@ class MainActivity : AppCompatActivity() {
                 val combinedDevices = StringBuilder()
                 val diagSummary = StringBuilder()
 
+                var redirectHits = 0
                 for (path in basePaths) {
                     try {
                         val (code, body) = routerRequest(path, "GET", null, null, "/index.asp")
+                        if (containsWindowLocation(body)) {
+                            redirectHits++
+                            diagSummary.append(path).append(" -> REDIRECT (window.location)\n")
+                            continue
+                        }
                         if (code in 200..299 && body.isNotBlank()) {
                             val item = JSONObject().apply {
                                 put("path", path)
@@ -1733,8 +1790,11 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", probeArray.length() > 0)
                     put("devicesRaw", combinedDevices.toString())
-                    put("macFilterRaw", macRaw)
+                    put("macFilterRaw", if (containsWindowLocation(macRaw)) "" else macRaw)
                     put("filterPolicy", filterPolicy)
+                    if (probeArray.length() == 0 && redirectHits > 0) {
+                        put("error", "أعاد الراوتر صفحة تحويل (window.location) بدل قائمة الأجهزة ($redirectHits مسار).")
+                    }
                     put("diag", diagSummary.toString())
                     put("probes", probeArray)
                 }.toString()
@@ -2186,16 +2246,22 @@ class MainActivity : AppCompatActivity() {
                 val combined = StringBuilder()
                 val diag = StringBuilder()
                 var anyOk = false
+                var redirectHits = 0
                 val okPagesForDom = mutableListOf<String>()
 
                 for (path in paths) {
                     try {
                         val (code, body) = routerRequest(path, "GET", null, null, "/index.asp", 3500, 5000)
+                        val isRedirect = containsWindowLocation(body)
                         val isLoginPage = Regex("""txt_Username|login\.cgi""", RegexOption.IGNORE_CASE).containsMatchIn(body)
                         diag.append(path).append(" -> ").append(code)
                             .append(" (").append(body.length).append("b")
-                            .append(if (isLoginPage) ", login" else "")
+                            .append(if (isRedirect) ", redirect(window.location)" else if (isLoginPage) ", login" else "")
                             .append(")\n")
+                        if (isRedirect) {
+                            redirectHits++
+                            continue
+                        }
                         if (code in 200..299 && body.isNotBlank() && !isLoginPage) {
                             anyOk = true
                             combined.append("\n<!-- ").append(path).append(" -->\n").append(body)
@@ -2250,6 +2316,9 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", anyOk)
                     put("raw", combined.toString())
+                    if (!anyOk && redirectHits > 0) {
+                        put("error", "أعاد الراوتر صفحة تحويل (window.location) بدل بيانات الخط.")
+                    }
                     put("diag", diag.toString())
                 }.toString()
             } catch (e: Exception) {
@@ -2281,16 +2350,22 @@ class MainActivity : AppCompatActivity() {
                 val combined = StringBuilder()
                 val diag = StringBuilder()
                 var anyOk = false
+                var redirectHits = 0
                 var firstWlanBasicOk: String? = null
 
                 for (path in paths) {
                     try {
                         val (code, body) = routerRequest(path, "GET", null, null, "/index.asp", 3500, 5000)
+                        val isRedirect = containsWindowLocation(body)
                         val isLoginPage = Regex("""txt_Username|login\.cgi""", RegexOption.IGNORE_CASE).containsMatchIn(body)
                         diag.append(path).append(" -> ").append(code)
                             .append(" (").append(body.length).append("b")
-                            .append(if (isLoginPage) ", login" else "")
+                            .append(if (isRedirect) ", redirect(window.location)" else if (isLoginPage) ", login" else "")
                             .append(")\n")
+                        if (isRedirect) {
+                            redirectHits++
+                            continue
+                        }
                         if (code in 200..299 && body.isNotBlank() && !isLoginPage) {
                             anyOk = true
                             combined.append("\n<!-- ").append(path).append(" -->\n").append(body)
@@ -2318,6 +2393,9 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", anyOk)
                     put("raw", combined.toString())
+                    if (!anyOk && redirectHits > 0) {
+                        put("error", "أعاد الراوتر صفحة تحويل (window.location) بدل إعدادات الواي فاي.")
+                    }
                     put("diag", diag.toString())
                 }.toString()
             } catch (e: Exception) {

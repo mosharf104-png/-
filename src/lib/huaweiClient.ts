@@ -67,7 +67,7 @@ export function normalizeRouterHost(rawHost: string): string {
 }
 
 export function getRouterBaseUrl(rawHost: string): string {
-  return `http://${normalizeRouterHost(rawHost)}`;
+  return `https://${normalizeRouterHost(rawHost)}`;
 }
 
 export function isPageHttps(): boolean {
@@ -293,6 +293,7 @@ export async function fetchLiveDevices(
   filterMode?: MacFilterState;
   filterMacs?: string[];
   diag?: string;
+  error?: string;
   sampleSnippet?: string;
 } | null> {
   // 1) Native Android APK path
@@ -305,8 +306,9 @@ export async function fetchLiveDevices(
         macFilterRaw?: string;
         filterPolicy?: string;
         diag?: string;
+        error?: string;
       };
-      if (!data.devicesRaw && !data.diag) return null;
+      if (!data.devicesRaw && !data.diag && !data.error) return null;
       const filterSet = parseHuaweiBlockedMacs(data.macFilterRaw || '');
       const parsed = parseHuaweiUserDevInfo(data.devicesRaw || '', filterSet);
       const filterMode: MacFilterState | undefined =
@@ -322,6 +324,7 @@ export async function fetchLiveDevices(
         filterMode,
         filterMacs: Array.from(filterSet),
         diag: data.diag,
+        error: data.error,
         sampleSnippet: (data.devicesRaw || '').replace(/\s+/g, ' ').slice(0, 700),
       };
     } catch {
@@ -1605,6 +1608,9 @@ export function parseHuaweiLineStats(rawInput: string, diag?: string): LineStats
           .slice(0, 500)}`
       : '';
 
+  const isWindowLocationRedirect =
+    /window\.location/i.test(raw) && !hasAnyMetric && !isConnected;
+
   return {
     model: model === '—' ? 'Huawei DN8245V-56' : model,
     firmware,
@@ -1624,7 +1630,9 @@ export function parseHuaweiLineStats(rawInput: string, diag?: string): LineStats
     hecErrors,
     esErrors,
     modulation,
-    statusLabel: isConnected
+    statusLabel: isWindowLocationRedirect
+      ? 'أعاد الراوتر صفحة تحويل (window.location) بدل البيانات'
+      : isConnected
       ? 'متصل بالإنترنت'
       : hasAnyMetric
       ? 'تمت قراءة بعض القيم من الراوتر'
@@ -1637,8 +1645,21 @@ export function fetchLiveLineStats(): LineStats | null {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter?.getLineStatsRaw) return null;
   try {
     const rawJson = window.AndroidRouter.getLineStatsRaw();
-    const parsed = JSON.parse(rawJson) as { ok?: boolean; raw?: string; diag?: string };
-    return parseHuaweiLineStats(parsed.raw || '', parsed.diag);
+    const parsed = JSON.parse(rawJson) as {
+      ok?: boolean;
+      raw?: string;
+      diag?: string;
+      error?: string;
+    };
+    const stats = parseHuaweiLineStats(parsed.raw || '', parsed.diag);
+    if (parsed.error) {
+      return {
+        ...stats,
+        statusLabel: parsed.error,
+        sourceDiag: [parsed.error, stats.sourceDiag].filter(Boolean).join('\n'),
+      };
+    }
+    return stats;
   } catch {
     return null;
   }
