@@ -14,7 +14,7 @@ interface RouterDebugPanelProps {
   commandLog: CommandLogEntry[];
 }
 
-type DebugSlot = 'lastFailed' | 'lastPost' | 'lastRequest';
+type DebugSlot = 'lastFailed' | 'lastLogin' | 'lastPost' | 'lastRequest';
 
 export function RouterDebugPanel({ mode, commandLog }: RouterDebugPanelProps) {
   const [debugInfo, setDebugInfo] = useState<NativeHttpDebugInfo | null>(() =>
@@ -45,9 +45,10 @@ export function RouterDebugPanel({ mode, commandLog }: RouterDebugPanelProps) {
     }, 30);
   };
 
+  const selectedRecord = debugInfo ? debugInfo[slot] : undefined;
   const activeRecord = debugInfo
-    ? debugInfo[slot] && (debugInfo[slot].url || debugInfo[slot].response)
-      ? debugInfo[slot]
+    ? selectedRecord && (selectedRecord.url || selectedRecord.response)
+      ? selectedRecord
       : debugInfo.lastPost.url
       ? debugInfo.lastPost
       : debugInfo.lastRequest
@@ -144,10 +145,11 @@ export function RouterDebugPanel({ mode, commandLog }: RouterDebugPanelProps) {
       </div>
 
       {/* Slot selector */}
-      <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 w-full sm:w-auto">
+      <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 w-full sm:w-auto">
         {(
           [
             { id: 'lastFailed', label: 'آخر فشل (403/خطأ)' },
+            { id: 'lastLogin', label: 'آخر تسجيل دخول' },
             { id: 'lastPost', label: 'آخر POST' },
             { id: 'lastRequest', label: 'آخر طلب عام' },
           ] as { id: DebugSlot; label: string }[]

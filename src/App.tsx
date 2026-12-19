@@ -56,6 +56,8 @@ import {
   fetchLiveWifiInfo,
   getNativeLocalIp,
   hasNativeAndroidBridge,
+  HttpDebugRecord,
+  logoutNativeRouter,
   normalizeRouterHost,
   setNativeMacBlocked,
   setNativeMacFilterMode,
@@ -169,6 +171,7 @@ export default function App() {
 
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [lastLoginDebug, setLastLoginDebug] = useState<HttpDebugRecord | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshingLine, setRefreshingLine] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -315,11 +318,18 @@ export default function App() {
     saveCredentials(normalized);
     setLoginLoading(true);
     setLoginError(null);
-    pushLog(buildLoginRequestSpec(normalized));
+    setLastLoginDebug(null);
 
     await new Promise((r) => window.setTimeout(r, 40));
 
     const result = await attemptRouterLogin(normalized);
+    if (result.loginDebug) {
+      setLastLoginDebug(result.loginDebug);
+    }
+
+    const loginSpec = buildLoginRequestSpec(normalized);
+    if (result.loginDebug?.url) loginSpec.url = result.loginDebug.url;
+    if (result.loginDebug?.body) loginSpec.body = result.loginDebug.body;
 
     if (result.ok) {
       setMode('live');
@@ -332,12 +342,12 @@ export default function App() {
           level: result.privilegeLevel,
           isAdmin: result.isAdmin !== false,
         });
-        const loginSpec = buildLoginRequestSpec(normalized);
-        loginSpec.statusNote = `الصلاحية المقروءة: ${result.privilegeLevel || (result.isAdmin === false ? 'محدود' : 'Admin')}`;
-        pushLog(loginSpec);
+        loginSpec.statusNote = `نجاح الدخول — الصلاحية: ${result.privilegeLevel || (result.isAdmin === false ? 'محدود' : 'Admin')}`;
       } else {
         setAccountPrivilege(null);
+        loginSpec.statusNote = result.message;
       }
+      pushLog(loginSpec);
       const count = await loadLiveDevicesList(normalized.proxyUrl);
       loadLiveLineAndWifi();
       if (result.isAdmin === false && result.privilegeLevel) {
@@ -354,6 +364,8 @@ export default function App() {
     } else {
       setAccountPrivilege(null);
       setLoginError(result.message);
+      loginSpec.statusNote = result.message;
+      pushLog(loginSpec);
     }
     setLoginLoading(false);
   };
@@ -409,8 +421,12 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    if (mode === 'live') {
+      logoutNativeRouter();
+    }
     setMode('disconnected');
     setLoginError(null);
+    setLastLoginDebug(null);
     setDiagnosticText(null);
   };
 
@@ -766,6 +782,7 @@ export default function App() {
         initialCredentials={credentials}
         loading={loginLoading}
         errorMessage={loginError}
+        loginDebug={lastLoginDebug}
         onLogin={handleLogin}
         onEnterPreview={handleEnterPreview}
         onOpenRouterWeb={handleOpenRouterWebFromLogin}

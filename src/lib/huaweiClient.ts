@@ -37,6 +37,7 @@ export interface AndroidRouterBridge {
   setProtectedMac?(mac: string): void;
   getLastHttpDebug?(): string;
   inspectWlanFilterPage?(): string;
+  logout?(): string;
 }
 
 declare global {
@@ -93,12 +94,12 @@ export function buildLoginRequestSpec(creds: RouterCredentials): CommandLogEntry
   return {
     id: buildCommandId(),
     timestamp: formatTimeNow(),
-    action: 'تسجيل الدخول (login.cgi)',
+    action: 'تسجيل الدخول (/asp/Login.asp)',
     method: 'POST',
-    url: `${base}/login.cgi`,
+    url: `${base}/asp/Login.asp`,
     body: `UserName=${encodeURIComponent(creds.username)}&PassWord=${maskedPass}&Language=english&x.X_HW_Token=<rand_token>`,
     statusNote: hasNativeAndroidBridge()
-      ? 'تم التنفيذ مباشرة عبر تطبيق الأندرويد.'
+      ? 'يجلب الرمز من /asp/GetRandCount.asp ثم يسجل الدخول مباشرة عبر تطبيق الأندرويد.'
       : 'يتطلب جلب الرمز أولاً من /asp/GetRandCount.asp',
   };
 }
@@ -155,6 +156,7 @@ export interface LiveLoginResult {
   message: string;
   privilegeLevel?: string;
   isAdmin?: boolean;
+  loginDebug?: HttpDebugRecord;
 }
 
 /**
@@ -176,6 +178,7 @@ export async function attemptRouterLogin(
         message?: string;
         privilegeLevel?: string;
         isAdmin?: boolean;
+        loginDebug?: HttpDebugRecord;
       };
       if (parsed.ok) {
         return {
@@ -183,6 +186,7 @@ export async function attemptRouterLogin(
           message: parsed.message || 'تم الاتصال براوتر WE بنجاح!',
           privilegeLevel: parsed.privilegeLevel,
           isAdmin: parsed.isAdmin,
+          loginDebug: parsed.loginDebug,
         };
       }
       return {
@@ -191,6 +195,7 @@ export async function attemptRouterLogin(
         message:
           parsed.message ||
           'تعذّر تسجيل الدخول. تأكد من الاتصال بواي فاي الراوتر وصحة اسم المستخدم وكلمة المرور.',
+        loginDebug: parsed.loginDebug,
       };
     } catch {
       return {
@@ -1902,6 +1907,16 @@ export interface NativeHttpDebugInfo {
   lastRequest: HttpDebugRecord;
   lastPost: HttpDebugRecord;
   lastFailed: HttpDebugRecord;
+  lastLogin?: HttpDebugRecord;
+}
+
+export function logoutNativeRouter(): void {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.logout) return;
+  try {
+    window.AndroidRouter.logout();
+  } catch {
+    // Ignore cleanup errors on logout
+  }
 }
 
 export interface WlanFilterInspectInfo {

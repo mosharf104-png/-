@@ -1,7 +1,10 @@
 import { useState, FormEvent } from 'react';
 import {
   AlertCircle,
+  Bug,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   Globe,
@@ -13,13 +16,19 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { RouterCredentials } from '../types/router';
-import { getRouterBaseUrl, hasNativeAndroidBridge, isPageHttps } from '../lib/huaweiClient';
+import {
+  getRouterBaseUrl,
+  hasNativeAndroidBridge,
+  HttpDebugRecord,
+  isPageHttps,
+} from '../lib/huaweiClient';
 import routerIconUrl from '../assets/images/we_router_icon.png';
 
 interface LoginScreenProps {
   initialCredentials: RouterCredentials;
   loading: boolean;
   errorMessage: string | null;
+  loginDebug?: HttpDebugRecord | null;
   onLogin: (creds: RouterCredentials) => void;
   onEnterPreview: (creds: RouterCredentials) => void;
   onOpenRouterWeb: (creds: RouterCredentials) => void;
@@ -30,6 +39,7 @@ export function LoginScreen({
   initialCredentials,
   loading,
   errorMessage,
+  loginDebug,
   onLogin,
   onEnterPreview,
   onOpenRouterWeb,
@@ -44,6 +54,8 @@ export function LoginScreen({
   const [proxyUrl, setProxyUrl] = useState(initialCredentials.proxyUrl || '');
   const [showPassword, setShowPassword] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(Boolean(initialCredentials.proxyUrl));
+  const [showLoginDebug, setShowLoginDebug] = useState(true);
+  const [copiedDebug, setCopiedDebug] = useState(false);
 
   const currentCreds: RouterCredentials = {
     host: host.trim() || '192.168.1.1',
@@ -60,6 +72,26 @@ export function LoginScreen({
 
   const nativeMode = hasNativeAndroidBridge();
   const httpsBlocked = !nativeMode && isPageHttps() && !proxyUrl.trim();
+
+  const hasLoginDebug = Boolean(loginDebug && (loginDebug.url || loginDebug.response));
+
+  const handleCopyLoginDebug = async () => {
+    if (!loginDebug) return;
+    const report = [
+      `=== LOGIN DEBUG (${loginDebug.time || ''}) ===`,
+      `Request: ${loginDebug.method || 'POST'} ${loginDebug.url || ''}`,
+      `HTTP Status: ${loginDebug.code ?? 0}`,
+      `Request Body:\n${loginDebug.body || '(empty)'}`,
+      `Full Router Response & Trace:\n${loginDebug.response || '(empty)'}`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopiedDebug(true);
+      window.setTimeout(() => setCopiedDebug(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
 
   return (
     <div className="min-h-dvh bg-[#F5F7FA] px-4 py-8 sm:py-12 flex flex-col justify-center">
@@ -263,7 +295,53 @@ export function LoginScreen({
                       <Globe className="w-3.5 h-3.5" />
                       <span>فتح {getRouterBaseUrl(host)} مباشرة</span>
                     </a>
+                    {hasLoginDebug && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginDebug((v) => !v)}
+                          className="min-h-[40px] px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100 transition-colors"
+                        >
+                          <Bug className="w-3.5 h-3.5" />
+                          <span>{showLoginDebug ? 'إخفاء تفاصيل الدخول' : 'عرض طلب ورد الدخول'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCopyLoginDebug}
+                          className="min-h-[40px] px-3 rounded-lg bg-white border border-amber-300 text-amber-900 text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-amber-100 transition-colors"
+                        >
+                          {copiedDebug ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>تم نسخ الرد</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>نسخ رد الراوتر</span>
+                            </>
+                          )}
+                        </button>
+                      </>
+                    )}
                   </div>
+
+                  {hasLoginDebug && showLoginDebug && loginDebug && (
+                    <div className="pt-2 border-t border-amber-200/80 space-y-2 text-xs">
+                      <div className="flex items-center justify-between text-amber-900 font-mono dir-ltr">
+                        <span>
+                          {loginDebug.method || 'POST'} · HTTP {loginDebug.code || '—'}
+                        </span>
+                        {loginDebug.time && <span>{loginDebug.time}</span>}
+                      </div>
+                      <pre className="p-2 rounded-lg bg-white/90 border border-amber-200 font-mono text-[11px] text-slate-800 dir-ltr text-left whitespace-pre-wrap break-all overflow-x-auto">
+                        {`${loginDebug.url || ''}\n\nBody:\n${loginDebug.body || '(empty)'}`}
+                      </pre>
+                      <pre className="max-h-56 p-2.5 rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] leading-relaxed dir-ltr text-left whitespace-pre-wrap break-all overflow-auto">
+                        {loginDebug.response || '(empty response)'}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               )}
 

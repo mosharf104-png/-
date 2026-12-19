@@ -98,6 +98,14 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastFailedResponse: String = ""
     @Volatile private var lastFailedTime: String = ""
 
+    @Volatile private var lastLoginMethod: String = ""
+    @Volatile private var lastLoginUrl: String = ""
+    @Volatile private var lastLoginBody: String = ""
+    @Volatile private var lastLoginCode: Int = 0
+    @Volatile private var lastLoginResponse: String = ""
+    @Volatile private var lastLoginTime: String = ""
+    @Volatile private var lastLoginTrace: String = ""
+
     private fun nowTimeStr(): String = try {
         java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
     } catch (_: Exception) {
@@ -458,20 +466,27 @@ class MainActivity : AppCompatActivity() {
     private fun buildCookieHeader(): String =
         cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-    private fun captureCookies(conn: HttpURLConnection) {
+    private fun captureCookies(conn: HttpURLConnection): List<String> {
+        val captured = mutableListOf<String>()
         conn.headerFields?.forEach { (key, values) ->
             if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
                 values.forEach { raw ->
+                    captured.add(raw)
                     val pair = raw.substringBefore(";").trim()
                     val eq = pair.indexOf('=')
                     if (eq > 0) {
                         val name = pair.substring(0, eq).trim()
                         val value = pair.substring(eq + 1).trim()
-                        if (value.isNotEmpty()) cookieJar[name] = value
+                        if (value.isEmpty() || value.equals("\"\"", ignoreCase = true)) {
+                            cookieJar.remove(name)
+                        } else {
+                            cookieJar[name] = value
+                        }
                     }
                 }
             }
         }
+        return captured
     }
 
     /**
@@ -490,7 +505,14 @@ class MainActivity : AppCompatActivity() {
         conn.setHostnameVerifier { hostname, _ -> isPrivateLanHost(hostname) }
     }
 
-    private fun routerRequest(
+    private data class HttpResponseMeta(
+        val code: Int,
+        val body: String,
+        val location: String?,
+        val setCookies: List<String>
+    )
+
+    private fun routerRequestWithMeta(
         path: String,
         method: String = "GET",
         formBody: String? = null,
@@ -498,7 +520,7 @@ class MainActivity : AppCompatActivity() {
         refererPath: String? = null,
         connectTimeoutMs: Int = 4500,
         readTimeoutMs: Int = 7000
-    ): Pair<Int, String> {
+    ): HttpResponseMeta {
         val scheme = schemeOverride ?: routerScheme
         val fullUrl = if (path.startsWith("http")) path else "$scheme://$routerHost$path"
         val conn = (URL(fullUrl).openConnection() as HttpURLConnection)
@@ -531,7 +553,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val code = conn.responseCode
-        captureCookies(conn)
+        val setCookies = captureCookies(conn)
         val stream = if (code >= 400) conn.errorStream else conn.inputStream
         val text = if (stream != null) {
             BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
@@ -573,7 +595,28 @@ class MainActivity : AppCompatActivity() {
             lastFailedResponse = trimmedResp
             lastFailedTime = ts
         }
-        return Pair(code, text)
+        return HttpResponseMeta(code, text, location, setCookies)
+    }
+
+    private fun routerRequest(
+        path: String,
+        method: String = "GET",
+        formBody: String? = null,
+        schemeOverride: String? = null,
+        refererPath: String? = null,
+        connectTimeoutMs: Int = 4500,
+        readTimeoutMs: Int = 7000
+    ): Pair<Int, String> {
+        val meta = routerRequestWithMeta(
+            path = path,
+            method = method,
+            formBody = formBody,
+            schemeOverride = schemeOverride,
+            refererPath = refererPath,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs
+        )
+        return Pair(meta.code, meta.body)
     }
 
     private fun extractOntToken(html: String): String {
@@ -986,22 +1029,12 @@ class MainActivity : AppCompatActivity() {
             else -> false
         }
 
-        val isAdmin = when {
-            isRestricted -> false
-            isSuperOrFullAdmin -> true
-            else -> {
-                // Verify empirically by checking access to an admin-only system page
-                val resetCode = try {
-                    routerRequest("/html/ssmp/reset/reset.asp", "GET", null, routerScheme, "/index.asp", 2500, 3000).first
-                } catch (_: Exception) { 0 }
-                resetCode in 200..299
-            }
-        }
+        val isAdmin = !isRestricted
 
         val label = when {
             isRestricted -> "حساب محدود الصلاحيات ($combined)"
-            !isAdmin -> if (combined.isNotEmpty()) "صلاحيات جزئية ($combined — لا يسمح بإعادة التشغيل)" else "حساب مستخدم عادي (غير Admin كامل)"
-            else -> if (combined.isNotEmpty()) "مدير كامل ($combined)" else "Admin"
+            !isAdmin -> if (combined.isNotEmpty()) "صلاحيات جزئية ($combined)" else "حساب مستخدم عادي"
+            else -> if (combined.isNotEmpty()) "مدير ($combined)" else "Admin"
         }
         return Pair(label, isAdmin)
     }
@@ -1051,28 +1084,272 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun reloginSilently(): Boolean {
-        if (lastPassword.isEmpty()) return false
-        return try {
-            cookieJar.clear()
-            val (_, tokenRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, routerScheme, "/", 3500, 5000)
-            val randToken = tokenRaw.replace("\uFEFF", "").trim()
-            val b64Pass = Base64.encodeToString(lastPassword.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-            val body = listOf(
-                "UserName=" + URLEncoder.encode(lastUsername, "UTF-8"),
+    private fun performCleanLogout(scheme: String = routerScheme): String {
+        val log = StringBuilder()
+        val logoutToken = try {
+            val (_, tkRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme, "/", 1500, 2000)
+            tkRaw.replace("\uFEFF", "").trim()
+        } catch (_: Exception) {
+            sessionEmbeddedToken
+        }
+        val tkParam = if (logoutToken.isNotEmpty()) {
+            "x.X_HW_Token=${URLEncoder.encode(logoutToken, "UTF-8")}"
+        } else {
+            ""
+        }
+        val logoutCalls = listOf(
+            Triple("/logout.cgi", "POST", tkParam),
+            Triple("/asp/Logout.asp", "POST", tkParam),
+            Triple("/html/ssmp/common/logout.cgi", "POST", tkParam),
+            Triple("/logout.cgi", "GET", null)
+        )
+        for ((ep, method, body) in logoutCalls) {
+            try {
+                val meta = routerRequestWithMeta(ep, method, body, scheme, "/index.asp", 1500, 2000)
+                log.append(method).append(" ").append(ep).append(" -> ").append(meta.code).append("\n")
+                if (meta.code in 200..399) break
+            } catch (_: Exception) {
+            }
+        }
+        cookieJar.clear()
+        runOnUiThread {
+            try {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {
+            }
+        }
+        return log.toString()
+    }
+
+    private fun extractRouterLoginError(code: Int, body: String, location: String?): String {
+        val loc = location ?: ""
+        val locErrMatch = Regex("""(?:err|LoginErr|FailReason)=([^&\s]+)""", RegexOption.IGNORE_CASE).find(loc)
+        if (locErrMatch != null) {
+            val v = locErrMatch.groupValues[1].trim()
+            if (v.isNotEmpty() && v != "0" && v != "none") {
+                return "رد الراوتر برفض الدخول (Location: $loc)"
+            }
+        }
+
+        val errInfoMatch = Regex(
+            """(?:GetErrStr|ShowErr|ErrMsg|LoginFailStr|alert)\s*\(\s*["']([^"']{3,220})["']\s*\)""",
+            RegexOption.IGNORE_CASE
+        ).find(body)
+        if (errInfoMatch != null) {
+            val msg = errInfoMatch.groupValues[1].trim()
+            if (!msg.contains("function", true)) return msg
+        }
+
+        val varErrMatch = Regex(
+            """(?:var\s+(?:errStr|ErrorMsg|LoginErrStr|FailInfo)\s*=\s*|innerHTML\s*=\s*)["']([^"']{4,200})["']""",
+            RegexOption.IGNORE_CASE
+        ).find(body)
+        if (varErrMatch != null) {
+            return varErrMatch.groupValues[1].trim()
+        }
+
+        val visibleErrMatch = Regex(
+            """<(?:div|span|p|td)[^>]*\b(?:id|class)=["'][^"']*(?:err|warn|loginfail)[^"']*["'][^>]*>([\s\S]*?)</(?:div|span|p|td)>""",
+            RegexOption.IGNORE_CASE
+        ).find(body)
+        if (visibleErrMatch != null && !Regex("""display\s*:\s*none""", RegexOption.IGNORE_CASE).containsMatchIn(visibleErrMatch.value)) {
+            val cleaned = visibleErrMatch.groupValues[1].replace(Regex("""<[^>]+>"""), " ").replace(Regex("""\s+"""), " ").trim()
+            if (cleaned.length >= 4 && !Regex("""UserName|PassWord|Username|Password""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+                return cleaned
+            }
+        }
+
+        val hexErr = bodyHasHuaweiError(body)
+        if (hexErr != null && hexErr != "session_expired") {
+            return "رفض الراوتر تسجيل الدخول ($hexErr)"
+        }
+
+        val errCodeNum = Regex("""(?:LoginTimes|ErrValue|errCode)\s*[:=]\s*["']?(-?\d+)""", RegexOption.IGNORE_CASE).find(body)?.groupValues?.get(1)
+        if (errCodeNum != null && errCodeNum != "0") {
+            return "رد الراوتر برفض الدخول (HTTP $code, code=$errCodeNum)"
+        }
+
+        if (code >= 400) {
+            val plain = body
+                .replace(Regex("""<script[\s\S]*?</script>""", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("""<style[\s\S]*?</style>""", RegexOption.IGNORE_CASE), " ")
+                .replace(Regex("""<[^>]+>"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (plain.isNotEmpty()) {
+                return "HTTP $code: ${plain.take(220)}"
+            }
+            return "رفض الراوتر الطلب (HTTP $code)"
+        }
+        return ""
+    }
+
+    private fun isAnotherAdminSessionError(errText: String, body: String, location: String?): Boolean {
+        val combined = "$errText\n${location ?: ""}\n$body"
+        return Regex(
+            """already\s*log|another\s*(?:user|admin)|other\s*user|has\s*logged|too\s*many\s*(?:users|sessions|login)|session\s*(?:exist|active|full|busy|occupied)|(?:user|admin)\s*is\s*(?:online|logged)|0xf7205001|LoginTimes\s*[:=]\s*["']?-\d""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(combined)
+    }
+
+    private fun hasActiveSidCookie(): Boolean = cookieJar.keys.any {
+        it.equals("sid", ignoreCase = true) ||
+            (it.contains("sid", ignoreCase = true) && !cookieJar[it].isNullOrBlank())
+    }
+
+    private fun evaluateLoginAttempt(meta: HttpResponseMeta, hadSidBefore: Boolean): Triple<Boolean, String, Boolean> {
+        val loc = meta.location ?: ""
+        val errText = extractRouterLoginError(meta.code, meta.body, meta.location)
+        val bodyLower = meta.body.lowercase()
+        val hasErrQuery = loc.contains("err=", ignoreCase = true) || bodyLower.contains("err=")
+        val redirectsToMain = meta.code in 301..303 &&
+            (loc.contains("index.asp", true) || loc.contains("frame.asp", true) || loc.contains("mainpage.asp", true)) &&
+            !hasErrQuery
+        val jsRedirectsToMain = (bodyLower.contains("index.asp") || bodyLower.contains("frame.asp") || bodyLower.contains("mainpage.asp")) &&
+            (bodyLower.contains("location") || bodyLower.contains("href")) &&
+            !bodyLower.contains("txt_password") &&
+            !hasErrQuery &&
+            errText.isEmpty()
+
+        val setSidNew = meta.setCookies.any { sc ->
+            val pair = sc.substringBefore(";").trim()
+            val k = pair.substringBefore("=").trim()
+            val v = pair.substringAfter("=", "").trim()
+            (k.equals("sid", true) || k.contains("sid", true)) && v.isNotEmpty()
+        }
+        val hasSid = setSidNew || (!hadSidBefore && hasActiveSidCookie())
+        val explicitLoginFormReturned = Regex("""id=["']txt_Password["']|name=["']PassWord["']""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(meta.body)
+
+        val succeeded = !hasErrQuery &&
+            errText.isEmpty() &&
+            !explicitLoginFormReturned &&
+            (setSidNew || hasSid || redirectsToMain || jsRedirectsToMain)
+
+        // Check if this endpoint simply wasn't the POST handler (e.g. /asp/Login.asp returned 404/405 or static login page with no error & no sid)
+        val shouldTryAlternateEndpoint = !succeeded &&
+            (meta.code == 404 || meta.code == 405 || (!setSidNew && !hasErrQuery && errText.isEmpty() && explicitLoginFormReturned))
+
+        return Triple(succeeded, errText, shouldTryAlternateEndpoint)
+    }
+
+    private fun executeSingleLoginFlow(
+        scheme: String,
+        username: String,
+        password: String
+    ): Triple<Boolean, String, String> {
+        val trace = StringBuilder()
+        routerScheme = scheme
+        cookieJar.clear()
+
+        // 1. Touch login page cleanly to acquire any initial language/session cookies
+        try {
+            val initMeta = routerRequestWithMeta("/asp/Login.asp", "GET", null, scheme, "/", 3000, 4500)
+            trace.append("GET /asp/Login.asp -> ").append(initMeta.code)
+                .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
+            if (scheme == "http" && initMeta.location?.startsWith("https://", ignoreCase = true) == true) {
+                throw IllegalStateException("REDIRECT_TO_HTTPS")
+            }
+        } catch (e: IllegalStateException) {
+            if (e.message == "REDIRECT_TO_HTTPS") throw e
+            trace.append("GET /asp/Login.asp -> ERR: ").append(e.message).append("\n")
+        } catch (e: Exception) {
+            trace.append("GET /asp/Login.asp -> ERR: ").append(e.message).append("\n")
+        }
+
+        val b64Pass = Base64.encodeToString(password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+
+        fun attemptEndpoint(endpoint: String): Triple<Boolean, String, Boolean> {
+            val randMeta = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, "/asp/Login.asp", 3500, 5000)
+            val randToken = randMeta.body.replace("\uFEFF", "").trim()
+            trace.append("GET /asp/GetRandCount.asp -> ").append(randMeta.code)
+                .append(" tokenLen=").append(randToken.length)
+                .append(" cookies=").append(cookieJar.keys.joinToString(",")).append("\n")
+
+            val formBody = listOf(
+                "UserName=" + URLEncoder.encode(username, "UTF-8"),
                 "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
                 "Language=english",
                 "x.X_HW_Token=" + URLEncoder.encode(randToken, "UTF-8")
             ).joinToString("&")
-            val (_, loginBody) = routerRequest("/login.cgi", "POST", body, routerScheme, "/", 4500, 6000)
-            val embedded = extractOntToken(loginBody)
-            if (embedded.isNotEmpty()) sessionEmbeddedToken = embedded
-            val hasSid = cookieJar.keys.any {
-                it.equals("sid", ignoreCase = true) ||
-                    it.equals("Cookie", ignoreCase = true) ||
-                    it.contains("sid", ignoreCase = true)
+
+            val hadSidBefore = hasActiveSidCookie()
+            val postMeta = routerRequestWithMeta(endpoint, "POST", formBody, scheme, "/asp/Login.asp", 4500, 6000)
+            val cookieSummary = postMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
+            trace.append("POST ").append(endpoint).append(" -> ").append(postMeta.code)
+                .append(" loc=").append(postMeta.location ?: "-")
+                .append(" setCookie=[").append(cookieSummary).append("]")
+                .append(" bodyLen=").append(postMeta.body.length).append("\n")
+
+            lastLoginMethod = "POST"
+            lastLoginUrl = "$scheme://$routerHost$endpoint"
+            lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<base64:${b64Pass.length}b>&Language=english&x.X_HW_Token=${URLEncoder.encode(randToken, "UTF-8")}"
+            lastLoginCode = postMeta.code
+            lastLoginResponse = buildString {
+                append("HTTP ").append(postMeta.code)
+                if (!postMeta.location.isNullOrBlank()) append(" | Location: ").append(postMeta.location)
+                if (cookieSummary.isNotEmpty()) append("\nSet-Cookie: ").append(cookieSummary)
+                append("\n\n").append(postMeta.body.take(4000))
             }
-            if (hasSid) {
+            lastLoginTime = nowTimeStr()
+
+            val fromLogin = extractOntToken(postMeta.body)
+            if (fromLogin.isNotEmpty()) sessionEmbeddedToken = fromLogin
+
+            val (ok, errText, tryAlt) = evaluateLoginAttempt(postMeta, hadSidBefore)
+            if (!ok && isAnotherAdminSessionError(errText, postMeta.body, postMeta.location)) {
+                trace.append("Detected open admin session -> cleaning via logout\n")
+                trace.append(performCleanLogout(scheme))
+                try {
+                    Thread.sleep(450L)
+                } catch (_: InterruptedException) {
+                }
+                val retryRand = routerRequestWithMeta("/asp/GetRandCount.asp", "GET", null, scheme, "/asp/Login.asp", 3500, 5000)
+                val retryToken = retryRand.body.replace("\uFEFF", "").trim()
+                val retryBody = listOf(
+                    "UserName=" + URLEncoder.encode(username, "UTF-8"),
+                    "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
+                    "Language=english",
+                    "x.X_HW_Token=" + URLEncoder.encode(retryToken, "UTF-8")
+                ).joinToString("&")
+                val retryMeta = routerRequestWithMeta(endpoint, "POST", retryBody, scheme, "/asp/Login.asp", 4500, 6000)
+                val retryCookies = retryMeta.setCookies.joinToString(" | ") { it.substringBefore(";") }
+                trace.append("RETRY POST ").append(endpoint).append(" -> ").append(retryMeta.code)
+                    .append(" setCookie=[").append(retryCookies).append("]\n")
+                lastLoginCode = retryMeta.code
+                lastLoginBody = "UserName=${URLEncoder.encode(username, "UTF-8")}&PassWord=<base64:${b64Pass.length}b>&Language=english&x.X_HW_Token=${URLEncoder.encode(retryToken, "UTF-8")}"
+                lastLoginResponse = buildString {
+                    append("HTTP ").append(retryMeta.code)
+                    if (!retryMeta.location.isNullOrBlank()) append(" | Location: ").append(retryMeta.location)
+                    if (retryCookies.isNotEmpty()) append("\nSet-Cookie: ").append(retryCookies)
+                    append("\n\n").append(retryMeta.body.take(4000))
+                }
+                val retryEval = evaluateLoginAttempt(retryMeta, false)
+                return retryEval
+            }
+            return Triple(ok, errText, tryAlt)
+        }
+
+        // Primary: POST /asp/Login.asp (exact router flow); fallback to /login.cgi ONLY if /asp/Login.asp returned 404/405 or static login form
+        var (ok, errText, tryAlt) = attemptEndpoint("/asp/Login.asp")
+        if (!ok && tryAlt) {
+            trace.append("/asp/Login.asp did not handle POST -> trying /login.cgi\n")
+            val alt = attemptEndpoint("/login.cgi")
+            ok = alt.first
+            if (alt.second.isNotEmpty()) errText = alt.second
+        }
+
+        lastLoginTrace = trace.toString()
+        return Triple(ok, errText, trace.toString())
+    }
+
+    private fun reloginSilently(): Boolean {
+        if (lastPassword.isEmpty()) return false
+        return try {
+            performCleanLogout(routerScheme)
+            val (ok, _, _) = executeSingleLoginFlow(routerScheme, lastUsername, lastPassword)
+            if (ok) {
                 try {
                     val (_, idxHtml) = routerRequest("/index.asp", "GET", null, routerScheme, "/", 3500, 5000)
                     val idxTok = extractOntToken(idxHtml)
@@ -1080,7 +1357,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                 }
             }
-            hasSid && !loginBody.contains("err=", ignoreCase = true)
+            ok
         } catch (_: Exception) {
             false
         }
@@ -1198,6 +1475,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getLastHttpDebug(): String {
             return JSONObject().apply {
+                put("lastLogin", JSONObject().apply {
+                    put("method", lastLoginMethod)
+                    put("url", lastLoginUrl)
+                    put("body", lastLoginBody)
+                    put("code", lastLoginCode)
+                    put("response", if (lastLoginTrace.isNotEmpty()) "$lastLoginResponse\n\n--- TRACE ---\n$lastLoginTrace" else lastLoginResponse)
+                    put("time", lastLoginTime)
+                })
                 put("lastRequest", JSONObject().apply {
                     put("method", lastHttpMethod)
                     put("url", lastHttpUrl)
@@ -1223,6 +1508,23 @@ class MainActivity : AppCompatActivity() {
                     put("time", lastFailedTime)
                 })
             }.toString()
+        }
+
+        @JavascriptInterface
+        fun logout(): String {
+            return try {
+                val trace = performCleanLogout(routerScheme)
+                JSONObject().apply {
+                    put("ok", true)
+                    put("trace", trace)
+                }.toString()
+            } catch (e: Exception) {
+                cookieJar.clear()
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "error")
+                }.toString()
+            }
         }
 
         @JavascriptInterface
@@ -1266,89 +1568,91 @@ class MainActivity : AppCompatActivity() {
                 routerHost = normalizeHost(host)
                 lastUsername = username.trim()
                 lastPassword = password
-                cookieJar.clear()
                 discoveredMenuPaths.clear()
                 sessionEmbeddedToken = ""
                 accountPrivilegeLevel = ""
                 accountIsAdmin = true
 
-                val schemes = listOf("http", "https")
+                // If a previous session cookie exists in this app, cleanly log out first
+                if (cookieJar.isNotEmpty()) {
+                    performCleanLogout(routerScheme)
+                }
+
                 var connected = false
-                var lastErr = ""
+                var routerErrText = ""
+                var networkErr = ""
 
-                for (scheme in schemes) {
+                // Try HTTP first; only try HTTPS if HTTP threw a connection/network exception (or redirected to https)
+                try {
+                    val (ok, errText, _) = executeSingleLoginFlow("http", lastUsername, password)
+                    connected = ok
+                    routerErrText = errText
+                } catch (e: Exception) {
+                    networkErr = e.message ?: "خطأ شبكة"
                     try {
-                        routerScheme = scheme
-                        cookieJar.clear()
-                        val (_, tokenRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme, "/")
-                        val randToken = tokenRaw.replace("\uFEFF", "").trim()
-
-                        val b64Pass = Base64.encodeToString(
-                            password.toByteArray(Charsets.UTF_8),
-                            Base64.NO_WRAP
-                        )
-                        val body = listOf(
-                            "UserName=" + URLEncoder.encode(lastUsername, "UTF-8"),
-                            "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
-                            "Language=english",
-                            "x.X_HW_Token=" + URLEncoder.encode(randToken, "UTF-8")
-                        ).joinToString("&")
-
-                        val (_, loginBody) = routerRequest("/login.cgi", "POST", body, scheme, "/")
-                        val fromLogin = extractOntToken(loginBody)
-                        if (fromLogin.isNotEmpty()) sessionEmbeddedToken = fromLogin
-
-                        val hasSid = cookieJar.keys.any {
-                            it.equals("sid", ignoreCase = true) ||
-                                it.equals("Cookie", ignoreCase = true) ||
-                                it.contains("sid", ignoreCase = true)
-                        }
-                        if (hasSid) {
-                            try {
-                                val (_, idxBody) = routerRequest("/index.asp", "GET", null, scheme, "/")
-                                if (sessionEmbeddedToken.isEmpty()) {
-                                    val fromIdx = extractOntToken(idxBody)
-                                    if (fromIdx.isNotEmpty()) sessionEmbeddedToken = fromIdx
-                                }
-                            } catch (_: Exception) {
-                            }
-                        }
-
-                        if (hasSid && !loginBody.contains("err=", ignoreCase = true)) {
-                            connected = true
-                            break
-                        } else if (randToken.isNotEmpty()) {
-                            lastErr = "اسم المستخدم أو كلمة المرور غير صحيحة."
-                        }
-                    } catch (e: Exception) {
-                        lastErr = "تأكد من الاتصال بنفس واي فاي راوتر WE (${e.message ?: "خطأ شبكة"})."
+                        val (okHttps, errHttps, _) = executeSingleLoginFlow("https", lastUsername, password)
+                        connected = okHttps
+                        routerErrText = errHttps
+                        networkErr = ""
+                    } catch (e2: Exception) {
+                        networkErr = e2.message ?: networkErr
                     }
                 }
 
+                // ONLY call post-login endpoints if login response verified success!
                 if (connected) {
+                    try {
+                        val (_, idxBody) = routerRequest("/index.asp", "GET", null, routerScheme, "/")
+                        if (sessionEmbeddedToken.isEmpty()) {
+                            val fromIdx = extractOntToken(idxBody)
+                            if (fromIdx.isNotEmpty()) sessionEmbeddedToken = fromIdx
+                        }
+                    } catch (_: Exception) {
+                    }
                     val (privLabel, isAdm) = detectAccountPrivilege()
                     accountPrivilegeLevel = privLabel
                     accountIsAdmin = isAdm
+                }
+
+                val loginDebugObj = JSONObject().apply {
+                    put("method", lastLoginMethod)
+                    put("url", lastLoginUrl)
+                    put("body", lastLoginBody)
+                    put("code", lastLoginCode)
+                    put("response", if (lastLoginTrace.isNotEmpty()) "$lastLoginResponse\n\n--- TRACE ---\n$lastLoginTrace" else lastLoginResponse)
+                    put("time", lastLoginTime)
+                }
+
+                val finalMessage = when {
+                    connected -> if (accountIsAdmin) {
+                        "تم الاتصال براوتر WE ($routerHost) بنجاح!"
+                    } else {
+                        "تم الاتصال، لكن الحساب بصلاحية: $accountPrivilegeLevel (وليس Admin كامل)."
+                    }
+                    routerErrText.isNotEmpty() -> "رفض الراوتر الدخول: $routerErrText"
+                    networkErr.isNotEmpty() -> "تأكد من الاتصال بنفس واي فاي راوتر WE ($networkErr)."
+                    else -> "تعذّر تسجيل الدخول (HTTP $lastLoginCode). راجع تفاصيل رد الراوتر بالأسفل."
                 }
 
                 JSONObject().apply {
                     put("ok", connected)
                     put("privilegeLevel", accountPrivilegeLevel)
                     put("isAdmin", accountIsAdmin)
-                    put(
-                        "message",
-                        if (connected) {
-                            if (accountIsAdmin) "تم الاتصال براوتر WE ($routerHost) بنجاح!"
-                            else "تم الاتصال، لكن الحساب بصلاحية: $accountPrivilegeLevel (وليس Admin كامل)."
-                        } else {
-                            lastErr.ifEmpty { "تعذّر تسجيل الدخول. راجع بيانات الراوتر." }
-                        }
-                    )
+                    put("message", finalMessage)
+                    put("loginDebug", loginDebugObj)
                 }.toString()
             } catch (e: Exception) {
                 JSONObject().apply {
                     put("ok", false)
                     put("message", "تعذّر الاتصال بالراوتر: ${e.message}")
+                    put("loginDebug", JSONObject().apply {
+                        put("method", lastLoginMethod)
+                        put("url", lastLoginUrl)
+                        put("body", lastLoginBody)
+                        put("code", lastLoginCode)
+                        put("response", lastLoginResponse.ifEmpty { e.message ?: "" })
+                        put("time", lastLoginTime)
+                    })
                 }.toString()
             }
         }
