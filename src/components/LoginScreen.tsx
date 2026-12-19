@@ -13,7 +13,8 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { RouterCredentials } from '../types/router';
-import { getRouterBaseUrl, isPageHttps } from '../lib/huaweiClient';
+import { getRouterBaseUrl, hasNativeAndroidBridge, isPageHttps } from '../lib/huaweiClient';
+import routerIconUrl from '../assets/images/we_router_icon.png';
 
 interface LoginScreenProps {
   initialCredentials: RouterCredentials;
@@ -57,7 +58,8 @@ export function LoginScreen({
     onLogin(currentCreds);
   };
 
-  const httpsBlocked = isPageHttps() && !proxyUrl.trim();
+  const nativeMode = hasNativeAndroidBridge();
+  const httpsBlocked = !nativeMode && isPageHttps() && !proxyUrl.trim();
 
   return (
     <div className="min-h-dvh bg-[#F5F7FA] px-4 py-8 sm:py-12 flex flex-col justify-center">
@@ -67,7 +69,7 @@ export function LoginScreen({
           <div>
             <div className="flex items-center gap-3 mb-6">
               <img
-                src="/src/assets/images/we_router_icon.png"
+                src={routerIconUrl}
                 alt="شعار مدير راوتر WE"
                 referrerPolicy="no-referrer"
                 className="w-11 h-11 rounded-xl object-cover shrink-0 shadow-xs"
@@ -189,44 +191,46 @@ export function LoginScreen({
                 </button>
               </div>
 
-              {/* Optional Local Proxy Section */}
-              <div className="pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowAdvanced((v) => !v)}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] text-xs font-semibold text-[#5B2D90] hover:underline"
-                >
-                  <Server className="w-3.5 h-3.5" />
-                  <span>إعداد متقدم: رابط الوسيط المحلي (لتجاوز CORS)</span>
-                  {showAdvanced ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
+              {/* Optional Local Proxy Section (web browser only) */}
+              {!nativeMode && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvanced((v) => !v)}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] text-xs font-semibold text-[#5B2D90] hover:underline"
+                  >
+                    <Server className="w-3.5 h-3.5" />
+                    <span>إعداد متقدم: رابط الوسيط المحلي (لتجاوز CORS)</span>
+                    {showAdvanced ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  {showAdvanced && (
+                    <div className="mt-2 pt-3 border-t border-slate-100">
+                      <label
+                        htmlFor="proxy-url"
+                        className="block text-xs font-semibold text-slate-700 mb-1"
+                      >
+                        رابط الوسيط المحلي (اختياري)
+                      </label>
+                      <input
+                        id="proxy-url"
+                        type="url"
+                        value={proxyUrl}
+                        onChange={(e) => setProxyUrl(e.target.value)}
+                        placeholder="http://127.0.0.1:8787"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm dir-ltr text-left focus:outline-none focus:ring-2 focus:ring-[#5B2D90]/25 focus:border-[#5B2D90]"
+                      />
+                      <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+                        يمكنك نسخ سكربت الوسيط المحلي من تبويب «مسارات الـ API» وتشغيله على
+                        كمبيوتر أو Termux متصل بنفس الواي فاي للاتصال الفعلي بالراوتر.
+                      </p>
+                    </div>
                   )}
-                </button>
-                {showAdvanced && (
-                  <div className="mt-2 pt-3 border-t border-slate-100">
-                    <label
-                      htmlFor="proxy-url"
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      رابط الوسيط المحلي (اختياري)
-                    </label>
-                    <input
-                      id="proxy-url"
-                      type="url"
-                      value={proxyUrl}
-                      onChange={(e) => setProxyUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:8787"
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-mono text-sm dir-ltr text-left focus:outline-none focus:ring-2 focus:ring-[#5B2D90]/25 focus:border-[#5B2D90]"
-                    />
-                    <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
-                      يمكنك نسخ سكربت الوسيط المحلي من تبويب «مسارات الـ API» وتشغيله على
-                      كمبيوتر أو Termux متصل بنفس الواي فاي للاتصال الفعلي بالراوتر.
-                    </p>
-                  </div>
-                )}
-              </div>
+                </div>
+              )}
 
               {errorMessage && (
                 <div

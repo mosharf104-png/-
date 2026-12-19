@@ -6,6 +6,29 @@ import {
 } from '../types/router';
 import { DAY_OPTIONS } from '../data/huaweiDn8245v';
 
+/**
+ * Native bridge injected by our Android APK (MainActivity.kt).
+ * When present, all router HTTP/CGI requests run directly inside Android
+ * with zero CORS or Mixed-Content blocks.
+ */
+export interface AndroidRouterBridge {
+  login(host: string, username: string, password: string): string;
+  getDevicesRaw(): string;
+  setMacBlocked(mac: string, block: boolean): string;
+  openRouterWeb(path: string): void;
+  getVersionName?(): string;
+}
+
+declare global {
+  interface Window {
+    AndroidRouter?: AndroidRouterBridge;
+  }
+}
+
+export function hasNativeAndroidBridge(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.AndroidRouter);
+}
+
 function encodeBase64(value: string): string {
   try {
     return window.btoa(unescape(encodeURIComponent(value)));
@@ -54,14 +77,17 @@ export function buildLoginRequestSpec(creds: RouterCredentials): CommandLogEntry
     method: 'POST',
     url: `${base}/login.cgi`,
     body: `UserName=${encodeURIComponent(creds.username)}&PassWord=${maskedPass}&Language=english&x.X_HW_Token=<rand_token>`,
-    statusNote: 'يتطلب جلب الرمز أولاً من /asp/GetRandCount.asp',
+    statusNote: hasNativeAndroidBridge()
+      ? 'تم التنفيذ مباشرة عبر تطبيق الأندرويد.'
+      : 'يتطلب جلب الرمز أولاً من /asp/GetRandCount.asp',
   };
 }
 
 export function buildBlockMacRequestSpec(
   host: string,
   mac: string,
-  block: boolean
+  block: boolean,
+  noteOverride?: string
 ): CommandLogEntry {
   const base = getRouterBaseUrl(host);
   if (block) {
@@ -72,7 +98,7 @@ export function buildBlockMacRequestSpec(
       method: 'POST',
       url: `${base}/html/bbsp/wlanmacfilter/add.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp`,
       body: `x.SourceMACAddress=${mac}&x.SSIDName=SSID1&x.X_HW_Token=<onttoken>`,
-      statusNote: 'يُرسل رمز onttoken جديداً من wlanmacfilter.asp قبل الحفظ.',
+      statusNote: noteOverride || 'يُرسل رمز onttoken جديداً من wlanmacfilter.asp قبل الحفظ.',
     };
   }
   return {
@@ -82,7 +108,7 @@ export function buildBlockMacRequestSpec(
     method: 'POST',
     url: `${base}/html/bbsp/wlanmacfilter/del.cgi?RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp`,
     body: `InternetGatewayDevice.X_HW_Security.WLANMacFilter.{id}=&x.X_HW_Token=<onttoken>`,
-    statusNote: 'يحذف قاعدة الـ MAC المطابقة من القائمة السوداء.',
+    statusNote: noteOverride || 'يحذف قاعدة الـ MAC المطابقة من القائمة السوداء.',
   };
 }
 
@@ -110,16 +136,44 @@ export interface LiveLoginResult {
 }
 
 /**
- * Attempts a real session login against a user-supplied local bridge proxy
- * (or directly over HTTP if running on the same LAN inside HTTP/WebView).
+ * Attempts a real session login:
+ * 1) Inside our Android APK -> uses native AndroidRouter bridge directly against 192.168.1.1!
+ * 2) In browser -> uses optional local bridge proxy or reports honest CORS/HTTPS limitation.
  */
 export async function attemptRouterLogin(
   creds: RouterCredentials
 ): Promise<LiveLoginResult> {
   const host = normalizeRouterHost(creds.host);
+
+  // Native Android APK path — real direct LAN connection!
+  if (hasNativeAndroidBridge() && window.AndroidRouter) {
+    try {
+      const rawJson = window.AndroidRouter.login(host, creds.username, creds.password);
+      const parsed = JSON.parse(rawJson) as { ok?: boolean; message?: string };
+      if (parsed.ok) {
+        return {
+          ok: true,
+          message: parsed.message || 'تم الاتصال براوتر WE بنجاح!',
+        };
+      }
+      return {
+        ok: false,
+        reason: 'auth-failed',
+        message:
+          parsed.message ||
+          'تعذّر تسجيل الدخول. تأكد من الاتصال بواي فاي الراوتر وصحة اسم المستخدم وكلمة المرور.',
+      };
+    } catch {
+      return {
+        ok: false,
+        reason: 'cors-or-unreachable',
+        message: 'حدث خطأ أثناء الاتصال المباشر بالراوتر من تطبيق الأندرويد.',
+      };
+    }
+  }
+
   const proxy = creds.proxyUrl.trim().replace(/\/+$/, '');
 
-  // If the user configured a local bridge (e.g. http://127.0.0.1:8787), use it first.
   if (proxy) {
     try {
       const controller = new AbortController();
@@ -160,7 +214,6 @@ export async function attemptRouterLogin(
     }
   }
 
-  // Direct browser attempt: honestly catch Mixed Content / CORS
   if (isPageHttps()) {
     return {
       ok: false,
@@ -168,7 +221,7 @@ export async function attemptRouterLogin(
       message:
         'المتصفح يعمل عبر HTTPS ولذلك يمنع الاتصال المباشر بعنوان http://' +
         host +
-        ' (Mixed Content + CORS). استخدم صفحة الراوتر بالداخل أو الوسيط المحلي أو وضع المعاينة.',
+        ' (Mixed Content + CORS). استخدم تطبيق الأندرويد أو وضع المعاينة أو الوسيط المحلي.',
     };
   }
 
@@ -185,7 +238,7 @@ export async function attemptRouterLogin(
       ok: false,
       reason: 'cors-or-unreachable',
       message:
-        'وصل الطلب للشبكة لكن الراوتر لا يرسل ترويسات CORS للمتصفح، لذا يلزم تشغيل الوسيط المحلي (proxy.mjs).',
+        'وصل الطلب للشبكة لكن الراوتر لا يرسل ترويسات CORS للمتصفح، لذا يلزم تطبيق الأندرويد أو الوسيط المحلي.',
     };
   } catch {
     return {
@@ -199,9 +252,28 @@ export async function attemptRouterLogin(
   }
 }
 
-export async function fetchLiveDevicesFromProxy(
+export async function fetchLiveDevices(
   proxyUrl: string
-): Promise<ConnectedDevice[] | null> {
+): Promise<{ devices: ConnectedDevice[]; rawDebug?: string } | null> {
+  // 1) Native Android APK path
+  if (hasNativeAndroidBridge() && window.AndroidRouter) {
+    try {
+      const jsonStr = window.AndroidRouter.getDevicesRaw();
+      const data = JSON.parse(jsonStr) as {
+        ok?: boolean;
+        devicesRaw?: string;
+        macFilterRaw?: string;
+      };
+      if (!data.ok || !data.devicesRaw) return null;
+      const blockedSet = parseHuaweiBlockedMacs(data.macFilterRaw || '');
+      const parsed = parseHuaweiUserDevInfo(data.devicesRaw, blockedSet);
+      return { devices: parsed, rawDebug: data.devicesRaw.slice(0, 600) };
+    } catch {
+      return null;
+    }
+  }
+
+  // 2) Optional local Node proxy path
   const proxy = proxyUrl.trim().replace(/\/+$/, '');
   if (!proxy) return null;
   try {
@@ -209,57 +281,141 @@ export async function fetchLiveDevicesFromProxy(
     if (!res.ok) return null;
     const data = (await res.json()) as { raw?: string };
     if (!data.raw) return null;
-    return parseHuaweiUserDevInfo(data.raw);
+    return { devices: parseHuaweiUserDevInfo(data.raw) };
   } catch {
     return null;
   }
 }
 
+export function setNativeMacBlocked(
+  mac: string,
+  block: boolean
+): { ok: boolean; message: string } | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter) return null;
+  try {
+    const resJson = window.AndroidRouter.setMacBlocked(mac, block);
+    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string };
+    return {
+      ok: Boolean(parsed.ok),
+      message:
+        parsed.message || (parsed.ok ? 'تم إرسال الأمر للراوتر بنجاح.' : 'تعذّر تنفيذ الأمر.'),
+    };
+  } catch {
+    return { ok: false, message: 'فشل التواصل مع الراوتر لتنفيذ أمر الحظر.' };
+  }
+}
+
+export function openNativeRouterWeb(path: string): boolean {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter) return false;
+  window.AndroidRouter.openRouterWeb(path);
+  return true;
+}
+
 /**
- * Best-effort parser for Huawei DN8245V / EchoLife `getuserdevinfo.asp` output.
+ * Extracts MAC addresses listed in Huawei `wlanmacfilter.asp`.
  */
-export function parseHuaweiUserDevInfo(raw: string): ConnectedDevice[] {
+export function parseHuaweiBlockedMacs(raw: string): Set<string> {
+  const blocked = new Set<string>();
+  const macRegex = /([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}/g;
+  const ctorRegex = /new\s+(?:stMacFilter|MacFilterInfo|WLANMacFilter)\(([\s\S]*?)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = ctorRegex.exec(raw)) !== null) {
+    const m = match[1].match(macRegex);
+    if (m) {
+      for (const addr of m) {
+        blocked.add(addr.toUpperCase().replace(/-/g, ':'));
+      }
+    }
+  }
+  return blocked;
+}
+
+function unescapeJsString(s: string): string {
+  return s
+    .replace(/\\x([0-9A-Fa-f]{2})/g, (_, h) =>
+      String.fromCharCode(parseInt(h, 16))
+    )
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, "'");
+}
+
+function pickBestHostname(args: string[], mac: string, ip: string): string {
+  for (const a of args) {
+    const v = a.trim();
+    if (!v) continue;
+    if (v === ip || v.toUpperCase().replace(/-/g, ':') === mac) continue;
+    if (/^InternetGatewayDevice\./i.test(v)) continue;
+    if (/^(online|offline|dhcp|static|auto|wifi|eth|wired|wireless|unknown|\d+)$/i.test(v)) continue;
+    if (/^(ssid\d+|lan\d+|wlan\d+|br\d+)$/i.test(v)) continue;
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) continue;
+    if (/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(v)) continue;
+    if (/^\d{2,}:\d{2,}/.test(v)) continue;
+    if (v.length >= 2 && v.length <= 48 && /[a-zA-Z\u0600-\u06FF]/.test(v)) {
+      return v;
+    }
+  }
+  return `جهاز (${mac.slice(-5)})`;
+}
+
+/**
+ * Robust parser for Huawei DN8245V-56 / EchoLife `getuserdevinfo.asp` output.
+ */
+export function parseHuaweiUserDevInfo(
+  raw: string,
+  blockedSet: Set<string> = new Set()
+): ConnectedDevice[] {
+  const seen = new Set<string>();
   const devices: ConnectedDevice[] = [];
-  const tupleRegex = /new\s+USERDevice\(([\s\S]*?)\)/g;
+  const tupleRegex = /new\s+USERDevice(?:Info)?\(([\s\S]*?)\)/g;
   let match: RegExpExecArray | null;
 
   while ((match = tupleRegex.exec(raw)) !== null) {
     const args = match[1]
       .split(',')
-      .map((s) => s.trim().replace(/^["']|["']$/g, ''));
-    // Typical Huawei EchoLife USERDevice signature includes IP, MAC, HostName, PortType, DevStatus
+      .map((s) => unescapeJsString(s.trim().replace(/^["']|["']$/g, '')));
     const ip = args.find((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a)) || '0.0.0.0';
-    const mac =
-      args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a)) || '';
-    if (!mac) continue;
-    const hostname = args[1] || `Device-${mac.slice(-5)}`;
+    const rawMac = args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a));
+    if (!rawMac) continue;
+    const mac = rawMac.toUpperCase().replace(/-/g, ':');
+    if (seen.has(mac)) continue;
+    seen.add(mac);
+
+    const hostname = pickBestHostname(args, mac, ip);
     const isOnline = args.some((a) => a.toLowerCase() === 'online');
-    const portInfo = args.find((a) => /ssid|wlan|lan/i.test(a)) || '';
-    const connectionType = /5g|ssid5|ssid2/i.test(portInfo)
+    const portInfo = args.find((a) => /ssid|wlan|lan|eth|wifi|5g/i.test(a)) || '';
+    const connectionType = /5g|ssid5|ssid2|wlan2/i.test(portInfo)
       ? 'wifi-5g'
-      : /lan/i.test(portInfo)
+      : /^(lan|eth)/i.test(portInfo) || /ethernet/i.test(portInfo)
       ? 'lan'
       : 'wifi-2.4g';
 
+    const isBlocked = blockedSet.has(mac);
+
     devices.push({
-      mac: mac.toUpperCase().replace(/-/g, ':'),
+      mac,
       ip,
       hostname,
       connectionType,
-      category: /tv/i.test(hostname)
+      category: /tv|samsung|lg|tcl|sony/i.test(hostname)
         ? 'tv'
-        : /iphone|android|galaxy|redmi|xiaomi/i.test(hostname)
+        : /iphone|android|galaxy|redmi|xiaomi|oppo|realme|vivo|huawei|phone|pixel/i.test(
+            hostname
+          )
         ? 'phone'
-        : /desktop|laptop|macbook/i.test(hostname)
+        : /desktop|laptop|macbook|pc-|win-/i.test(hostname)
         ? 'laptop'
         : /tab|ipad/i.test(hostname)
         ? 'tablet'
         : /ps4|ps5|playstation|xbox/i.test(hostname)
         ? 'console'
         : 'other',
-      online: isOnline,
-      blocked: false,
-      leaseOrUptime: isOnline ? 'متصل الآن' : 'غير متصل حالياً',
+      online: isOnline && !isBlocked,
+      blocked: isBlocked,
+      leaseOrUptime: isBlocked
+        ? 'محظور من القائمة السوداء'
+        : isOnline
+        ? 'متصل الآن'
+        : 'غير متصل حالياً',
       signalLabel:
         connectionType === 'lan'
           ? 'كابل Ethernet'
@@ -300,7 +456,6 @@ export function isScheduleCurrentlyActive(
       currentMinutes < endMin
     );
   }
-  // Overnight window (e.g., 22:00 -> 07:00)
   const prevJsDay = (currentJsDay + 6) % 7;
   const prevDay = DAY_OPTIONS.find((d) => d.jsDay === prevJsDay)?.code;
   return (

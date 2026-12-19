@@ -36,9 +36,12 @@ import {
   buildBlockMacRequestSpec,
   buildLoginRequestSpec,
   buildScheduleRequestSpec,
-  fetchLiveDevicesFromProxy,
+  fetchLiveDevices,
+  hasNativeAndroidBridge,
   normalizeRouterHost,
+  setNativeMacBlocked,
 } from './lib/huaweiClient';
+import routerIconUrl from './assets/images/we_router_icon.png';
 import { LoginScreen } from './components/LoginScreen';
 import { DevicesView } from './components/DevicesView';
 import { SpeedControlView } from './components/SpeedControlView';
@@ -66,19 +69,21 @@ const VIEW_TITLES: Record<AppView, string> = {
   speed: 'تحديد السرعة لكل جهاز',
   schedules: 'الجدول الزمني للإنترنت',
   usage: 'استهلاك البيانات',
-  'router-web': 'صفحة الراوتر المدمجة',
+  'router-web': 'صفحة الراوتر الأصلية',
   api: 'مسارات الـ API وتقرير الدعم',
 };
 
 function applyLocalOverrides(
   baseDevices: ConnectedDevice[],
   aliases: Record<string, string>,
-  blockedMacs: string[] | null
+  blockedMacs: string[] | null,
+  isLive: boolean
 ): ConnectedDevice[] {
   return baseDevices.map((d) => ({
     ...d,
     alias: aliases[d.mac] || d.alias,
-    blocked: blockedMacs ? blockedMacs.includes(d.mac) : d.blocked,
+    // In live mode, trust the router's actual MAC filter list!
+    blocked: isLive ? d.blocked : blockedMacs ? blockedMacs.includes(d.mac) : d.blocked,
   }));
 }
 
@@ -113,14 +118,32 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3200);
+    const t = window.setTimeout(() => setToast(null), 3500);
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const devices = applyLocalOverrides(rawDevices, aliases, blockedMacs);
+  const devices = applyLocalOverrides(
+    rawDevices,
+    aliases,
+    blockedMacs,
+    mode === 'live'
+  );
 
   const pushLog = (entry: CommandLogEntry) => {
     setCommandLog((prev) => [entry, ...prev].slice(0, 20));
+  };
+
+  const loadLiveDevicesList = async (proxyUrl: string) => {
+    const res = await fetchLiveDevices(proxyUrl);
+    if (res && res.devices.length > 0) {
+      setRawDevices(res.devices);
+      return res.devices.length;
+    }
+    if (res) {
+      setRawDevices([]);
+      return 0;
+    }
+    return null;
   };
 
   const handleLogin = async (creds: RouterCredentials) => {
@@ -134,20 +157,28 @@ export default function App() {
     setLoginError(null);
     pushLog(buildLoginRequestSpec(normalized));
 
+    // Allow React to paint loading indicator before synchronous Android bridge call
+    await new Promise((r) => window.setTimeout(r, 40));
+
     const result = await attemptRouterLogin(normalized);
-    setLoginLoading(false);
 
     if (result.ok) {
       setMode('live');
       setActiveView('devices');
-      setToast(result.message);
-      const liveDevices = await fetchLiveDevicesFromProxy(normalized.proxyUrl);
-      if (liveDevices && liveDevices.length > 0) {
-        setRawDevices(liveDevices);
+      const count = await loadLiveDevicesList(normalized.proxyUrl);
+      if (count !== null && count > 0) {
+        setToast(`تم الاتصال بالراوتر وجلب ${count} جهاز فعلي!`);
+      } else if (count === 0) {
+        setToast(
+          'تم الاتصال بالراوتر، لكن لم تُقرأ قائمة الأجهزة تلقائياً. افتح «صفحة الراوتر» للتحقق.'
+        );
+      } else {
+        setToast(result.message);
       }
     } else {
       setLoginError(result.message);
     }
+    setLoginLoading(false);
   };
 
   const handleEnterPreview = (creds: RouterCredentials) => {
@@ -196,25 +227,51 @@ export default function App() {
 
   const handleRefreshDevices = async () => {
     setRefreshing(true);
-    if (mode === 'live' && credentials.proxyUrl.trim()) {
-      const live = await fetchLiveDevicesFromProxy(credentials.proxyUrl);
-      if (live && live.length > 0) {
-        setRawDevices(live);
-        setToast(`تم تحديث القائمة (${live.length} جهاز).`);
+    await new Promise((r) => window.setTimeout(r, 40));
+    if (mode === 'live') {
+      const count = await loadLiveDevicesList(credentials.proxyUrl);
+      if (count !== null) {
+        setToast(`تم تحديث القائمة من الراوتر (${count} جهاز).`);
       } else {
-        setToast('لم يرجع الوسيط أجهزة جديدة.');
+        setToast('تعذّر تحديث القائمة من الراوتر. تأكد من الاتصال بالواي فاي.');
       }
     } else {
-      await new Promise((r) => window.setTimeout(r, 450));
+      await new Promise((r) => window.setTimeout(r, 350));
       setToast('تم تحديث بيانات المعاينة.');
     }
     setRefreshing(false);
   };
 
-  const handleToggleBlock = (mac: string) => {
+  const handleToggleBlock = async (mac: string) => {
     const target = devices.find((d) => d.mac === mac);
     if (!target) return;
     const willBlock = !target.blocked;
+
+    if (mode === 'live' && hasNativeAndroidBridge()) {
+      const res = setNativeMacBlocked(mac, willBlock);
+      pushLog(buildBlockMacRequestSpec(credentials.host, mac, willBlock, res?.message));
+      if (res?.ok) {
+        setRawDevices((prev) =>
+          prev.map((d) =>
+            d.mac === mac ? { ...d, blocked: willBlock, online: willBlock ? false : d.online } : d
+          )
+        );
+        setToast(
+          willBlock
+            ? `تم إرسال أمر حظر "${target.alias || target.hostname}" للراوتر.`
+            : `تم إرسال أمر فك حظر "${target.alias || target.hostname}" للراوتر.`
+        );
+        window.setTimeout(() => {
+          void loadLiveDevicesList(credentials.proxyUrl);
+        }, 1200);
+      } else {
+        setToast(
+          res?.message ||
+            'تعذّر تنفيذ الحظر عبر API — جرّب فتح قسم «حظر MAC» في تبويب صفحة الراوتر.'
+        );
+      }
+      return;
+    }
 
     const currentBlockedSet = new Set(
       blockedMacs ?? rawDevices.filter((d) => d.blocked).map((d) => d.mac)
@@ -230,12 +287,8 @@ export default function App() {
 
     setToast(
       willBlock
-        ? `تم وضع "${target.alias || target.hostname}" في قائمة الحظر${
-            mode === 'preview' ? ' (معاينة محلية — أُضيف الأمر لسجل الـ API)' : ''
-          }.`
-        : `تم فك الحظر عن "${target.alias || target.hostname}"${
-            mode === 'preview' ? ' (معاينة محلية — أُضيف الأمر لسجل الـ API)' : ''
-          }.`
+        ? `تم وضع "${target.alias || target.hostname}" في قائمة الحظر (معاينة محلية).`
+        : `تم فك الحظر عن "${target.alias || target.hostname}" (معاينة محلية).`
     );
   };
 
@@ -310,7 +363,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:shrink-0 bg-white border-l border-slate-200 p-4 sticky top-0 h-dvh">
         <div className="flex items-center gap-3 px-2 py-2 mb-5">
           <img
-            src="/src/assets/images/we_router_icon.png"
+            src={routerIconUrl}
             alt="شعار مدير راوتر WE"
             referrerPolicy="no-referrer"
             className="w-10 h-10 rounded-xl object-cover shrink-0 shadow-xs"
@@ -351,7 +404,7 @@ export default function App() {
           <div className="px-2 text-xs text-slate-500">
             الوضع:{' '}
             <span className="font-semibold text-slate-800">
-              {mode === 'preview' ? 'معاينة (تجريبي)' : 'متصل عبر الوسيط'}
+              {mode === 'live' ? 'متصل فعلياً بالراوتر' : 'معاينة (تجريبي)'}
             </span>
           </div>
           <button
@@ -367,17 +420,16 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Compact Sticky Header (<= 56px on mobile) */}
         <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="min-w-0 flex items-center gap-2.5">
             <h1 className="text-base sm:text-lg font-bold text-slate-900 truncate">
               {VIEW_TITLES[activeView]}
             </h1>
-            <span className="hidden sm:inline text-xs text-slate-400" aria-hidden="true">
+            <span className="text-xs text-slate-400" aria-hidden="true">
               ·
             </span>
-            <span className="hidden sm:inline text-xs text-slate-500 whitespace-nowrap">
-              {mode === 'preview' ? 'وضع معاينة' : credentials.host}
+            <span className="text-xs text-slate-500 whitespace-nowrap font-medium">
+              {mode === 'live' ? 'متصل فعلياً' : 'معاينة'}
             </span>
           </div>
 
@@ -392,23 +444,17 @@ export default function App() {
         </header>
 
         <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-5 pb-24 lg:pb-8">
-          {/* Honest Preview Mode Notice */}
           {mode === 'preview' && activeView !== 'router-web' && activeView !== 'api' && (
             <div className="mb-4 px-4 py-2.5 rounded-xl bg-slate-100 border border-slate-200 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
               <span>
-                أنت تتصفح <strong>وضع المعاينة التجريبي</strong> لأن المتصفح لا يصل
-                مباشرة إلى{' '}
-                <span className="font-mono dir-ltr inline-block">
-                  http://{credentials.host}
-                </span>
-                .
+                أنت تتصفح <strong>وضع المعاينة التجريبي</strong> (بيانات غير حقيقية).
               </span>
               <button
                 type="button"
-                onClick={() => setActiveView('api')}
+                onClick={handleLogout}
                 className="font-semibold text-[#5B2D90] hover:underline whitespace-nowrap"
               >
-                طريقة الاتصال الحقيقي
+                تسجيل الدخول للراوتر
               </button>
             </div>
           )}
@@ -472,7 +518,7 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation Bar (compact <= 62px height) */}
+      {/* Mobile Bottom Navigation Bar */}
       <nav
         aria-label="تنقل الموبايل"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6 items-center px-1 pt-1 pb-safe"

@@ -1,126 +1,266 @@
 package com.werouter.dn8245v
 
 import android.annotation.SuppressLint
-import android.content.Context
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
+import android.util.Base64
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var loginContainer: ScrollView
-    private lateinit var webContainer: LinearLayout
-    private lateinit var topBar: LinearLayout
-    private lateinit var bottomBar: View
-    private lateinit var webView: WebView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var txtHeaderTitle: TextView
-    private lateinit var btnProtocol: Button
+    private lateinit var appWebView: WebView
+    private lateinit var rawRouterContainer: LinearLayout
+    private lateinit var rawTopBar: LinearLayout
+    private lateinit var rawRouterWebView: WebView
+    private lateinit var rawProgressBar: ProgressBar
+    private lateinit var txtRawTitle: TextView
 
-    private lateinit var inputHost: EditText
-    private lateinit var inputUser: EditText
-    private lateinit var inputPass: EditText
-    private lateinit var checkboxRemember: CheckBox
+    private var routerHost: String = "192.168.1.1"
+    private var routerScheme: String = "http"
+    private var lastUsername: String = "admin"
+    private var lastPassword: String = ""
+    private var rawAutoFilled: Boolean = false
 
-    private var currentHost: String = "192.168.1.1"
-    private var currentScheme: String = "http"
-    private var currentPath: String = "/"
-    private var triedHttpsFallback: Boolean = false
-    private var autoFilledOnce: Boolean = false
-
-    private val prefs by lazy {
-        getSharedPreferences("we_dn8245v_prefs", Context.MODE_PRIVATE)
-    }
+    private val cookieJar = ConcurrentHashMap<String, String>()
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        loginContainer = findViewById(R.id.loginContainer)
-        webContainer = findViewById(R.id.webContainer)
-        topBar = findViewById(R.id.topBar)
-        bottomBar = findViewById(R.id.bottomBar)
-        webView = findViewById(R.id.routerWebView)
-        progressBar = findViewById(R.id.progressBar)
-        txtHeaderTitle = findViewById(R.id.txtHeaderTitle)
-        btnProtocol = findViewById(R.id.btnProtocol)
+        appWebView = findViewById(R.id.appWebView)
+        rawRouterContainer = findViewById(R.id.rawRouterContainer)
+        rawTopBar = findViewById(R.id.rawTopBar)
+        rawRouterWebView = findViewById(R.id.rawRouterWebView)
+        rawProgressBar = findViewById(R.id.rawProgressBar)
+        txtRawTitle = findViewById(R.id.txtRawTitle)
 
-        inputHost = findViewById(R.id.inputHost)
-        inputUser = findViewById(R.id.inputUser)
-        inputPass = findViewById(R.id.inputPass)
-        checkboxRemember = findViewById(R.id.checkboxRemember)
-
-        applySystemBarInsets()
-        loadSavedCredentials()
-        setupWebView()
+        applyInsets()
+        setupAppWebView()
+        setupRawRouterWebView()
         setupActions()
         setupBackNavigation()
+
+        // Launch our own Arabic React UI directly inside the APK
+        appWebView.loadUrl("file:///android_asset/web/index.html")
     }
 
-    private fun applySystemBarInsets() {
+    private fun applyInsets() {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = true
         controller.isAppearanceLightNavigationBars = true
 
-        val topBasePadV = topBar.paddingTop
-        val topBasePadH = topBar.paddingLeft
-        val bottomBasePadBottom = bottomBar.paddingBottom
+        val baseTop = rawTopBar.paddingTop
+        val baseH = rawTopBar.paddingLeft
 
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.rootContainer)) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topBar.setPadding(topBasePadH, topBasePadV + bars.top, topBasePadH, topBasePadV)
-            bottomBar.setPadding(0, 0, 0, bottomBasePadBottom + bars.bottom)
-            loginContainer.setPadding(0, bars.top, 0, bars.bottom)
+            appWebView.setPadding(0, bars.top, 0, bars.bottom)
+            rawTopBar.setPadding(baseH, baseTop + bars.top, baseH, baseTop)
+            rawRouterContainer.setPadding(0, 0, 0, bars.bottom)
             insets
         }
     }
 
-    private fun updateStatusBarAppearance(darkHeader: Boolean) {
+    private fun setDarkStatusBar(dark: Boolean) {
         val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.isAppearanceLightStatusBars = !darkHeader
+        controller.isAppearanceLightStatusBars = !dark
         controller.isAppearanceLightNavigationBars = true
     }
 
-    private fun loadSavedCredentials() {
-        inputHost.setText(prefs.getString("host", "192.168.1.1"))
-        inputUser.setText(prefs.getString("user", "admin"))
-        inputPass.setText(prefs.getString("pass", ""))
-        checkboxRemember.isChecked = prefs.getBoolean("remember", true)
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
+    private fun setupAppWebView() {
+        appWebView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = true
+            allowContentAccess = true
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = true
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = true
+            databaseEnabled = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            cacheMode = WebSettings.LOAD_DEFAULT
+        }
+        appWebView.webChromeClient = WebChromeClient()
+        appWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                // Intercept direct http://192.168.x.x links inside our UI and open them in the fallback overlay
+                if (url.startsWith("http://192.168.") || url.startsWith("https://192.168.")) {
+                    val path = Uri.parse(url).path ?: "/"
+                    runOnUiThread { showRawRouter(path) }
+                    return true
+                }
+                return false
+            }
+        }
+        appWebView.addJavascriptInterface(AndroidRouterBridge(), "AndroidRouter")
     }
 
-    private fun saveCredentials(host: String, user: String, pass: String, remember: Boolean) {
-        prefs.edit().apply {
-            putString("host", host)
-            putString("user", user)
-            putString("pass", if (remember) pass else "")
-            putBoolean("remember", remember)
-            apply()
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupRawRouterWebView() {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(rawRouterWebView, true)
+
+        rawRouterWebView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
+
+        rawRouterWebView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                rawProgressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                rawProgressBar.progress = newProgress
+            }
+        }
+
+        rawRouterWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean = false
+
+            @SuppressLint("WebViewClientOnReceivedSslError")
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                val h = try { Uri.parse(error?.url ?: "").host } catch (_: Exception) { null }
+                if (isPrivateLanHost(h)) handler?.proceed() else handler?.cancel()
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val html = """
+                        <!doctype html><html lang="ar" dir="rtl"><head><meta name="viewport" content="width=device-width,initial-scale=1"/></head>
+                        <body style="font-family:sans-serif;text-align:center;padding:32px;background:#F5F7FA;color:#0F172A">
+                          <h3 style="color:#5B2D90">تعذّر فتح صفحة الراوتر</h3>
+                          <p>تأكد من الاتصال بنفس واي فاي راوتر WE واضغط تحديث.</p>
+                        </body></html>
+                    """.trimIndent()
+                    view?.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (!rawAutoFilled && lastPassword.isNotEmpty()) {
+                    val u = JSONObject.quote(lastUsername)
+                    val p = JSONObject.quote(lastPassword)
+                    val js = """
+                        (function() {
+                          var ue = document.getElementById('txt_Username') || document.querySelector('input[name="UserName"], input[type="text"]');
+                          var pe = document.getElementById('txt_Password') || document.querySelector('input[name="PassWord"], input[type="password"]');
+                          if (ue && pe) { ue.value = $u; pe.value = $p; return true; }
+                          return false;
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(js) { res ->
+                        if (res == "true") rawAutoFilled = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setupActions() {
+        findViewById<Button>(R.id.btnBackToApp).setOnClickListener {
+            rawRouterContainer.visibility = View.GONE
+            appWebView.visibility = View.VISIBLE
+            setDarkStatusBar(false)
+        }
+        findViewById<Button>(R.id.btnRawRefresh).setOnClickListener {
+            rawRouterWebView.reload()
+        }
+    }
+
+    private fun showRawRouter(path: String) {
+        val safePath = if (path.startsWith("/")) path else "/$path"
+        rawAutoFilled = false
+        txtRawTitle.text = routerHost
+        appWebView.visibility = View.GONE
+        rawRouterContainer.visibility = View.VISIBLE
+        setDarkStatusBar(true)
+        // Share cookies collected by native HttpURLConnection into WebView
+        val cookieHeader = buildCookieHeader()
+        if (cookieHeader.isNotEmpty()) {
+            val cm = CookieManager.getInstance()
+            cookieHeader.split("; ").forEach { pair ->
+                cm.setCookie("$routerScheme://$routerHost/", pair)
+            }
+            cm.flush()
+        }
+        rawRouterWebView.loadUrl("$routerScheme://$routerHost$safePath")
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (rawRouterContainer.visibility == View.VISIBLE) {
+                    if (rawRouterWebView.canGoBack()) {
+                        rawRouterWebView.goBack()
+                    } else {
+                        rawRouterContainer.visibility = View.GONE
+                        appWebView.visibility = View.VISIBLE
+                        setDarkStatusBar(false)
+                    }
+                } else if (appWebView.canGoBack()) {
+                    appWebView.goBack()
+                } else {
+                    finish()
+                }
+            }
+        })
     }
 
     private fun normalizeHost(raw: String): String {
@@ -131,251 +271,289 @@ class MainActivity : AppCompatActivity() {
         return if (cleaned.isEmpty()) "192.168.1.1" else cleaned
     }
 
-    /**
-     * Allow self-signed router certificates strictly on private LAN IP ranges
-     * (Huawei DN8245V-56 redirects to HTTPS with a self-signed cert on some firmware).
-     */
     private fun isPrivateLanHost(host: String?): Boolean {
         if (host.isNullOrBlank()) return false
         val h = host.lowercase()
-        val configuredHost = currentHost.substringBefore(':').lowercase()
-        if (h == configuredHost) return true
+        val cfg = routerHost.substringBefore(':').lowercase()
+        if (h == cfg) return true
         if (h.startsWith("192.168.") || h.startsWith("10.")) return true
-        val match172 = Regex("""^172\.(\d{1,3})\.""").find(h)
-        if (match172 != null) {
-            val octet = match172.groupValues[1].toIntOrNull() ?: return false
-            return octet in 16..31
-        }
-        return false
+        val match = Regex("""^172\.(\d{1,3})\.""").find(h) ?: return false
+        val octet = match.groupValues[1].toIntOrNull() ?: return false
+        return octet in 16..31
     }
 
-    private fun showErrorPage(title: String, message: String) {
-        val safeTitle = title.replace("<", "&lt;").replace(">", "&gt;")
-        val safeMessage = message.replace("<", "&lt;").replace(">", "&gt;")
-        val html = """
-            <!doctype html>
-            <html lang="ar" dir="rtl">
-            <head>
-              <meta name="viewport" content="width=device-width,initial-scale=1"/>
-              <style>
-                body{font-family:sans-serif;background:#F5F7FA;color:#0F172A;padding:24px;line-height:1.8;text-align:center}
-                .box{background:#fff;border:1px solid #E2E8F0;border-radius:16px;padding:22px;max-width:420px;margin:40px auto}
-                h2{font-size:17px;margin:0 0 8px;color:#5B2D90}
-                p{font-size:14px;color:#475569;margin:0}
-              </style>
-            </head>
-            <body>
-              <div class="box">
-                <h2>$safeTitle</h2>
-                <p>$safeMessage</p>
-              </div>
-            </body>
-            </html>
-        """.trimIndent()
-        webView.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
-    }
+    private fun buildCookieHeader(): String =
+        cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
-
-        webView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            builtInZoomControls = true
-            displayZoomControls = false
-            allowContentAccess = true
-            javaScriptCanOpenWindowsAutomatically = true
-            setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            cacheMode = WebSettings.LOAD_DEFAULT
-        }
-
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
-                progressBar.progress = newProgress
-            }
-        }
-
-        webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?
-            ): Boolean {
-                // Keep all router navigation strictly inside the app (never jump to Chrome).
-                return false
-            }
-
-            @SuppressLint("WebViewClientOnReceivedSslError")
-            override fun onReceivedSslError(
-                view: WebView?,
-                handler: SslErrorHandler?,
-                error: SslError?
-            ) {
-                val failingHost = try {
-                    Uri.parse(error?.url ?: "").host
-                } catch (_: Exception) {
-                    null
-                }
-                if (isPrivateLanHost(failingHost)) {
-                    handler?.proceed()
-                } else {
-                    handler?.cancel()
-                }
-            }
-
-            override fun onReceivedError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                error: WebResourceError?
-            ) {
-                super.onReceivedError(view, request, error)
-                if (request?.isForMainFrame == true) {
-                    if (currentScheme == "http" && !triedHttpsFallback) {
-                        triedHttpsFallback = true
-                        currentScheme = "https"
-                        btnProtocol.text = "HTTPS"
-                        openRouterPath(currentPath)
-                        return
+    private fun captureCookies(conn: HttpURLConnection) {
+        conn.headerFields?.forEach { (key, values) ->
+            if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
+                values.forEach { raw ->
+                    val pair = raw.substringBefore(";").trim()
+                    val eq = pair.indexOf('=')
+                    if (eq > 0) {
+                        val name = pair.substring(0, eq).trim()
+                        val value = pair.substring(eq + 1).trim()
+                        if (value.isNotEmpty()) cookieJar[name] = value
                     }
-                    val detail = error?.description?.toString() ?: "تعذّر الاتصال"
-                    showErrorPage(
-                        "تعذّر فتح الراوتر ($currentHost)",
-                        "تأكد إن موبايلك متصل بنفس واي فاي راوتر WE (مش باقة الموبايل)، أو جرّب تبديل HTTP/HTTPS من الشريط العلوي. ($detail)"
-                    )
                 }
             }
+        }
+    }
 
-            override fun onReceivedHttpError(
-                view: WebView?,
-                request: WebResourceRequest?,
-                errorResponse: WebResourceResponse?
-            ) {
-                super.onReceivedHttpError(view, request, errorResponse)
-                if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 200) >= 400) {
-                    showErrorPage(
-                        "الراوتر رفض الصفحة (${errorResponse?.statusCode})",
-                        "سجّل الدخول أولاً من زر «الرئيسية»، وبعدها افتح القسم المطلوب."
-                    )
-                }
+    /**
+     * Scoped HTTPS trust helper used ONLY for private LAN router IPs
+     * (Huawei DN8245V-56 uses a self-signed certificate on some WE firmware).
+     */
+    private fun configureLanSsl(conn: HttpsURLConnection) {
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+        })
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(null, trustAll, SecureRandom())
+        conn.sslSocketFactory = ctx.socketFactory
+        conn.setHostnameVerifier { hostname, _ -> isPrivateLanHost(hostname) }
+    }
+
+    private fun routerRequest(
+        path: String,
+        method: String = "GET",
+        formBody: String? = null,
+        schemeOverride: String? = null
+    ): Pair<Int, String> {
+        val scheme = schemeOverride ?: routerScheme
+        val fullUrl = if (path.startsWith("http")) path else "$scheme://$routerHost$path"
+        val conn = (URL(fullUrl).openConnection() as HttpURLConnection)
+        if (conn is HttpsURLConnection && isPrivateLanHost(URL(fullUrl).host)) {
+            configureLanSsl(conn)
+        }
+        conn.requestMethod = method
+        conn.connectTimeout = 5000
+        conn.readTimeout = 8000
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("Referer", "$scheme://$routerHost/")
+        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android)")
+        val cookies = buildCookieHeader()
+        if (cookies.isNotEmpty()) {
+            conn.setRequestProperty("Cookie", cookies)
+        }
+        if (method == "POST" && formBody != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
+                it.write(formBody)
+                it.flush()
             }
+        }
+        val code = conn.responseCode
+        captureCookies(conn)
+        val stream = if (code >= 400) conn.errorStream else conn.inputStream
+        val text = if (stream != null) {
+            BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        } else {
+            ""
+        }
+        val location = conn.getHeaderField("Location")
+        conn.disconnect()
+        if (code in 301..303 && !location.isNullOrBlank()) {
+            if (location.startsWith("https://")) {
+                routerScheme = "https"
+            }
+        }
+        return Pair(code, text)
+    }
 
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                val user = inputUser.text.toString().trim()
-                val pass = inputPass.text.toString()
-                if (!autoFilledOnce && (pass.isNotEmpty() || user.isNotEmpty())) {
-                    val safeUser = JSONObject.quote(user)
-                    val safePass = JSONObject.quote(pass)
-                    val script = """
-                        (function() {
-                          var u = document.getElementById('txt_Username') || document.querySelector('input[name="UserName"], input[type="text"]');
-                          var p = document.getElementById('txt_Password') || document.querySelector('input[name="PassWord"], input[type="password"]');
-                          if (u && p) {
-                            u.value = $safeUser;
-                            p.value = $safePass;
-                            u.dispatchEvent(new Event('input', { bubbles: true }));
-                            p.dispatchEvent(new Event('input', { bubbles: true }));
-                            return true;
-                          }
-                          return false;
-                        })();
-                    """.trimIndent()
-                    view?.evaluateJavascript(script) { result ->
-                        if (result == "true") {
-                            autoFilledOnce = true
+    private fun extractOntToken(html: String): String {
+        val patterns = listOf(
+            Regex("""id=["']hwonttoken["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""name=["']onttoken["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""value=["']([0-9a-fA-F]{24,})["'][^>]*name=["']onttoken["']""", RegexOption.IGNORE_CASE)
+        )
+        for (p in patterns) {
+            val m = p.find(html)
+            if (m != null) return m.groupValues[1].trim()
+        }
+        return ""
+    }
+
+    inner class AndroidRouterBridge {
+
+        @JavascriptInterface
+        fun getVersionName(): String = "2.0.0"
+
+        @JavascriptInterface
+        fun openRouterWeb(path: String) {
+            runOnUiThread { showRawRouter(path) }
+        }
+
+        @JavascriptInterface
+        fun login(host: String, username: String, password: String): String {
+            return try {
+                routerHost = normalizeHost(host)
+                lastUsername = username.trim()
+                lastPassword = password
+                cookieJar.clear()
+
+                // Try HTTP first, then HTTPS if router uses HTTPS
+                val schemes = listOf("http", "https")
+                var connected = false
+                var lastErr = ""
+
+                for (scheme in schemes) {
+                    try {
+                        routerScheme = scheme
+                        cookieJar.clear()
+                        // Step 1: Prime session & fetch anti-CSRF rand token
+                        val (_, tokenRaw) = routerRequest("/asp/GetRandCount.asp", "GET", null, scheme)
+                        val randToken = tokenRaw.replace("\uFEFF", "").trim()
+
+                        // Step 2: Submit credentials (Base64 encoded password per Huawei EchoLife spec)
+                        val b64Pass = Base64.encodeToString(
+                            password.toByteArray(Charsets.UTF_8),
+                            Base64.NO_WRAP
+                        )
+                        val body = listOf(
+                            "UserName=" + URLEncoder.encode(lastUsername, "UTF-8"),
+                            "PassWord=" + URLEncoder.encode(b64Pass, "UTF-8"),
+                            "Language=english",
+                            "x.X_HW_Token=" + URLEncoder.encode(randToken, "UTF-8")
+                        ).joinToString("&")
+
+                        val (_, loginBody) = routerRequest("/login.cgi", "POST", body, scheme)
+                        val hasSid = cookieJar.keys.any {
+                            it.equals("sid", ignoreCase = true) ||
+                            it.equals("Cookie", ignoreCase = true) ||
+                            it.contains("sid", ignoreCase = true)
+                        }
+                        val verifiedDevices = if (hasSid) {
+                            val (dc, dr) = routerRequest("/html/bbsp/userdevinfo/getuserdevinfo.asp", "GET", null, scheme)
+                            dc in 200..299 && (dr.contains("USERDevice") || !dr.contains("login.cgi"))
+                        } else {
+                            false
+                        }
+
+                        if (verifiedDevices || (hasSid && !loginBody.contains("err", ignoreCase = true))) {
+                            connected = true
+                            break
+                        } else if (randToken.isNotEmpty()) {
+                            lastErr = "اسم المستخدم أو كلمة المرور غير صحيحة."
+                        }
+                    } catch (e: Exception) {
+                        lastErr = "تأكد من الاتصال بنفس واي فاي راوتر WE (${e.message ?: "خطأ شبكة"})."
+                    }
+                }
+
+                JSONObject().apply {
+                    put("ok", connected)
+                    put(
+                        "message",
+                        if (connected) "تم الاتصال براوتر WE ($routerHost) بنجاح!"
+                        else lastErr.ifEmpty { "تعذّر تسجيل الدخول. راجع بيانات الراوتر." }
+                    )
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", "تعذّر الاتصال بالراوتر: ${e.message}")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getDevicesRaw(): String {
+            return try {
+                val (dc, devicesRaw) = routerRequest("/html/bbsp/userdevinfo/getuserdevinfo.asp")
+                val (_, macRaw) = routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
+                val ok = dc in 200..299 && devicesRaw.isNotBlank()
+                JSONObject().apply {
+                    put("ok", ok)
+                    put("devicesRaw", devicesRaw)
+                    put("macFilterRaw", macRaw)
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", e.message ?: "error")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun setMacBlocked(mac: String, block: Boolean): String {
+            return try {
+                val normalizedMac = mac.trim().uppercase().replace("-", ":")
+                val (_, pageHtml) = routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
+                val token = extractOntToken(pageHtml)
+                if (token.isEmpty()) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("message", "تعذّر استخراج رمز onttoken من الراوتر. افتح «صفحة الراوتر ← حظر MAC».")
+                    }.toString()
+                }
+
+                if (block) {
+                    val body = listOf(
+                        "x.SourceMACAddress=" + URLEncoder.encode(normalizedMac, "UTF-8"),
+                        "x.SSIDName=SSID1",
+                        "x.X_HW_Token=" + URLEncoder.encode(token, "UTF-8")
+                    ).joinToString("&")
+                    val (code, _) = routerRequest(
+                        "/html/bbsp/wlanmacfilter/add.cgi?x=InternetGatewayDevice.X_HW_Security.WLANMacFilter&RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp",
+                        "POST",
+                        body
+                    )
+                    JSONObject().apply {
+                        put("ok", code in 200..399)
+                        put(
+                            "message",
+                            if (code in 200..399) "تم إرسال أمر حظر $normalizedMac للراوتر."
+                            else "رفض الراوتر أمر الحظر (كود $code)."
+                        )
+                    }.toString()
+                } else {
+                    // Find exact instance domain path matching this MAC
+                    val rowRegex = Regex("""new\s+(?:stMacFilter|MacFilterInfo|WLANMacFilter)\(([\s\S]*?)\)""")
+                    var targetDomain: String? = null
+                    for (m in rowRegex.findAll(pageHtml)) {
+                        val content = m.groupValues[1]
+                        if (content.uppercase().replace("-", ":").contains(normalizedMac)) {
+                            val firstArg = Regex("""["']([^"']+)["']""").find(content)?.groupValues?.get(1)
+                            if (!firstArg.isNullOrBlank()) {
+                                targetDomain = firstArg
+                                break
+                            }
                         }
                     }
+                    if (targetDomain.isNullOrBlank()) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "لم يتم العثور على قاعدة حظر لهذا الجهاز. افتح «صفحة الراوتر ← حظر MAC».")
+                        }.toString()
+                    }
+                    val body = URLEncoder.encode(targetDomain, "UTF-8") + "=&x.X_HW_Token=" +
+                        URLEncoder.encode(token, "UTF-8")
+                    val (code, _) = routerRequest(
+                        "/html/bbsp/wlanmacfilter/del.cgi?RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp",
+                        "POST",
+                        body
+                    )
+                    JSONObject().apply {
+                        put("ok", code in 200..399)
+                        put(
+                            "message",
+                            if (code in 200..399) "تم إرسال أمر فك حظر $normalizedMac للراوتر."
+                            else "رفض الراوتر أمر فك الحظر (كود $code)."
+                        )
+                    }.toString()
                 }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", "فشل تنفيذ الأمر: ${e.message}")
+                }.toString()
             }
         }
-    }
-
-    private fun openRouterPath(path: String) {
-        currentPath = if (path.startsWith("/")) path else "/$path"
-        val url = "$currentScheme://$currentHost$currentPath"
-        txtHeaderTitle.text = currentHost
-        btnProtocol.text = currentScheme.uppercase()
-        webView.loadUrl(url)
-    }
-
-    private fun setupActions() {
-        findViewById<Button>(R.id.btnOpenRouter).setOnClickListener {
-            currentHost = normalizeHost(inputHost.text.toString())
-            currentScheme = "http"
-            triedHttpsFallback = false
-            val user = inputUser.text.toString().trim()
-            val pass = inputPass.text.toString()
-            saveCredentials(currentHost, user, pass, checkboxRemember.isChecked)
-            autoFilledOnce = false
-
-            loginContainer.visibility = View.GONE
-            webContainer.visibility = View.VISIBLE
-            updateStatusBarAppearance(darkHeader = true)
-            openRouterPath("/")
-            Toast.makeText(
-                this,
-                "جاري فتح $currentHost داخل التطبيق...",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        btnProtocol.setOnClickListener {
-            currentScheme = if (currentScheme == "http") "https" else "http"
-            triedHttpsFallback = true
-            autoFilledOnce = false
-            openRouterPath(currentPath)
-        }
-
-        findViewById<Button>(R.id.btnRefresh).setOnClickListener {
-            webView.reload()
-        }
-
-        findViewById<Button>(R.id.btnSettings).setOnClickListener {
-            webContainer.visibility = View.GONE
-            loginContainer.visibility = View.VISIBLE
-            updateStatusBarAppearance(darkHeader = false)
-        }
-
-        findViewById<Button>(R.id.btnNavHome).setOnClickListener {
-            autoFilledOnce = false
-            openRouterPath("/")
-        }
-        findViewById<Button>(R.id.btnNavDevices).setOnClickListener {
-            openRouterPath("/html/bbsp/userdevinfo/userdevinfo.asp")
-        }
-        findViewById<Button>(R.id.btnNavBlock).setOnClickListener {
-            openRouterPath("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
-        }
-        findViewById<Button>(R.id.btnNavSchedule).setOnClickListener {
-            openRouterPath("/html/bbsp/parentalctrl/parentalctrlstatus.asp")
-        }
-        findViewById<Button>(R.id.btnNavQos).setOnClickListener {
-            openRouterPath("/html/bbsp/qosspdt/qosspdt.asp")
-        }
-        findViewById<Button>(R.id.btnNavWan).setOnClickListener {
-            openRouterPath("/html/bbsp/waninfo/waninfo.asp")
-        }
-    }
-
-    private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (webContainer.visibility == View.VISIBLE && webView.canGoBack()) {
-                    webView.goBack()
-                } else if (webContainer.visibility == View.VISIBLE) {
-                    webContainer.visibility = View.GONE
-                    loginContainer.visibility = View.VISIBLE
-                    updateStatusBarAppearance(darkHeader = false)
-                } else {
-                    finish()
-                }
-            }
-        })
     }
 }
