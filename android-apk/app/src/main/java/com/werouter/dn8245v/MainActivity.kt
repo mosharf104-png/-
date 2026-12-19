@@ -528,7 +528,7 @@ class MainActivity : AppCompatActivity() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val activeNet = cm?.activeNetwork
-            val caps = cm?.activeNetworkCapabilities
+            val caps = if (activeNet != null) cm.getNetworkCapabilities(activeNet) else null
             if (activeNet != null && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                 wifiConnected = true
                 val props = cm.getLinkProperties(activeNet)
