@@ -1,10 +1,15 @@
 export type AppView =
   | 'devices'
+  | 'network'
   | 'schedules'
   | 'router-web'
-  | 'api';
+  | 'more';
 
 export type ConnectionMode = 'disconnected' | 'preview' | 'live';
+
+export type MacFilterMode = 'blacklist' | 'whitelist';
+
+export type MacFilterState = 'off' | 'blacklist' | 'whitelist';
 
 export interface RouterCredentials {
   host: string;
@@ -92,4 +97,50 @@ export interface RouterShortcut {
   label: string;
   path: string;
   description: string;
+  color: 'violet' | 'blue' | 'emerald' | 'amber' | 'rose' | 'cyan' | 'indigo' | 'teal' | 'orange';
+}
+
+export interface LineStats {
+  model: string;
+  firmware: string;
+  uptime: string;
+  wanIp: string;
+  dns: string;
+  downSpeedMbps: string;
+  upSpeedMbps: string;
+  maxDownMbps: string;
+  maxUpMbps: string;
+  snrDownDb: string;
+  snrUpDb: string;
+  attenuationDownDb: string;
+  attenuationUpDb: string;
+  statusLabel: string;
+  sourceDiag?: string;
+}
+
+export interface WifiNetworkInfo {
+  index: number; // 1 = 2.4GHz, 5 = 5GHz
+  bandLabel: string;
+  ssid: string;
+  password: string;
+  enabled: boolean;
+  hidden: boolean;
+  channel: string;
+  security: string;
+}
+
+export interface GitHubReleaseAsset {
+  name: string;
+  downloadCount: number;
+  sizeBytes: number;
+  downloadUrl: string;
+}
+
+export interface GitHubReleaseInfo {
+  tagName: string;
+  name: string;
+  publishedAt: string;
+  htmlUrl: string;
+  assets: GitHubReleaseAsset[];
+  totalDownloads: number;
 }

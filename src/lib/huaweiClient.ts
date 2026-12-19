@@ -2,7 +2,11 @@ import {
   AccessSchedule,
   CommandLogEntry,
   ConnectedDevice,
+  GitHubReleaseInfo,
+  LineStats,
+  MacFilterState,
   RouterCredentials,
+  WifiNetworkInfo,
 } from '../types/router';
 import { DAY_OPTIONS } from '../data/huaweiDn8245v';
 
@@ -15,8 +19,22 @@ export interface AndroidRouterBridge {
   login(host: string, username: string, password: string): string;
   getDevicesRaw(): string;
   setMacBlocked(mac: string, block: boolean): string;
+  setMacFilterMode?(policy: string): string;
+  getLineStatsRaw?(): string;
+  getWifiInfoRaw?(): string;
+  rebootRouter?(): string;
+  applyParentalSchedule?(
+    mac: string,
+    mode: string,
+    startTime: string,
+    endTime: string,
+    daysCsv: string,
+    enabled: boolean
+  ): string;
   openRouterWeb(path: string): void;
   getVersionName?(): string;
+  getLocalIpAddress?(): string;
+  setProtectedMac?(mac: string): void;
 }
 
 declare global {
@@ -256,6 +274,8 @@ export async function fetchLiveDevices(
   proxyUrl: string
 ): Promise<{
   devices: ConnectedDevice[];
+  filterMode?: MacFilterState;
+  filterMacs?: string[];
   diag?: string;
   sampleSnippet?: string;
 } | null> {
@@ -267,13 +287,24 @@ export async function fetchLiveDevices(
         ok?: boolean;
         devicesRaw?: string;
         macFilterRaw?: string;
+        filterPolicy?: string;
         diag?: string;
       };
       if (!data.devicesRaw && !data.diag) return null;
-      const blockedSet = parseHuaweiBlockedMacs(data.macFilterRaw || '');
-      const parsed = parseHuaweiUserDevInfo(data.devicesRaw || '', blockedSet);
+      const filterSet = parseHuaweiBlockedMacs(data.macFilterRaw || '');
+      const parsed = parseHuaweiUserDevInfo(data.devicesRaw || '', filterSet);
+      const filterMode: MacFilterState | undefined =
+        data.filterPolicy === 'off'
+          ? 'off'
+          : data.filterPolicy === 'whitelist'
+          ? 'whitelist'
+          : data.filterPolicy === 'blacklist'
+          ? 'blacklist'
+          : undefined;
       return {
         devices: parsed,
+        filterMode,
+        filterMacs: Array.from(filterSet),
         diag: data.diag,
         sampleSnippet: (data.devicesRaw || '').replace(/\s+/g, ' ').slice(0, 700),
       };
@@ -298,11 +329,11 @@ export async function fetchLiveDevices(
 
 export function setNativeMacBlocked(
   mac: string,
-  block: boolean
+  addToList: boolean
 ): { ok: boolean; message: string } | null {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter) return null;
   try {
-    const resJson = window.AndroidRouter.setMacBlocked(mac, block);
+    const resJson = window.AndroidRouter.setMacBlocked(mac, addToList);
     const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string };
     return {
       ok: Boolean(parsed.ok),
@@ -310,14 +341,78 @@ export function setNativeMacBlocked(
         parsed.message || (parsed.ok ? 'تم إرسال الأمر للراوتر بنجاح.' : 'تعذّر تنفيذ الأمر.'),
     };
   } catch {
-    return { ok: false, message: 'فشل التواصل مع الراوتر لتنفيذ أمر الحظر.' };
+    return { ok: false, message: 'فشل التواصل مع الراوتر لتنفيذ أمر القائمة.' };
   }
+}
+
+export function setNativeMacFilterMode(
+  policy: MacFilterState
+): { ok: boolean; message: string } | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.setMacFilterMode) return null;
+  try {
+    const resJson = window.AndroidRouter.setMacFilterMode(policy);
+    const parsed = JSON.parse(resJson) as { ok?: boolean; message?: string };
+    return {
+      ok: Boolean(parsed.ok),
+      message:
+        parsed.message ||
+        (parsed.ok ? 'تم تحديث وضع القائمة على الراوتر.' : 'تعذّر تغيير وضع القائمة.'),
+    };
+  } catch {
+    return { ok: false, message: 'فشل التواصل مع الراوتر لتغيير وضع القائمة.' };
+  }
+}
+
+export function buildFilterModeRequestSpec(
+  host: string,
+  policy: MacFilterState,
+  noteOverride?: string
+): CommandLogEntry {
+  const base = getRouterBaseUrl(host);
+  const body =
+    policy === 'off'
+      ? 'x.WlanMacFilterRight=0&x.X_HW_Token=<onttoken>'
+      : `x.WlanMacFilterRight=1&x.MacFilterPolicy=${policy === 'whitelist' ? 1 : 0}&x.X_HW_Token=<onttoken>`;
+  return {
+    id: buildCommandId(),
+    timestamp: formatTimeNow(),
+    action:
+      policy === 'off'
+        ? 'إيقاف فلترة MAC بالكامل'
+        : policy === 'whitelist'
+        ? 'تفعيل القائمة البيضاء (Whitelist)'
+        : 'تفعيل القائمة السوداء (Blacklist)',
+    method: 'POST',
+    url: `${base}/html/bbsp/wlanmacfilter/set.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp`,
+    body,
+    statusNote:
+      noteOverride || 'يتطلب رمز onttoken جديداً من صفحة wlanmacfilter.asp.',
+  };
 }
 
 export function openNativeRouterWeb(path: string): boolean {
   if (!hasNativeAndroidBridge() || !window.AndroidRouter) return false;
   window.AndroidRouter.openRouterWeb(path);
   return true;
+}
+
+export function getNativeLocalIp(): string | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.getLocalIpAddress) return null;
+  try {
+    const ip = window.AndroidRouter.getLocalIpAddress().trim();
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) ? ip : null;
+  } catch {
+    return null;
+  }
+}
+
+export function syncNativeProtectedMac(mac: string | null): void {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.setProtectedMac) return;
+  try {
+    window.AndroidRouter.setProtectedMac(mac ? mac.toUpperCase().replace(/-/g, ':') : '');
+  } catch {
+    // Ignore native bridge error
+  }
 }
 
 /**
@@ -348,131 +443,327 @@ function unescapeJsString(s: string): string {
     .replace(/\\'/g, "'");
 }
 
-function pickBestHostname(args: string[], mac: string, ip: string): string {
-  for (const a of args) {
-    const v = a.trim();
-    if (!v) continue;
-    if (v === ip || v.toUpperCase().replace(/-/g, ':') === mac) continue;
-    if (/^InternetGatewayDevice\./i.test(v)) continue;
-    if (/^(online|offline|dhcp|static|auto|wifi|eth|wired|wireless|unknown|\d+)$/i.test(v)) continue;
-    if (/^(ssid\d+|lan\d+|wlan\d+|br\d+)$/i.test(v)) continue;
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) continue;
-    if (/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(v)) continue;
-    if (/^\d{2,}:\d{2,}/.test(v)) continue;
-    if (v.length >= 2 && v.length <= 48 && /[a-zA-Z\u0600-\u06FF]/.test(v)) {
-      return v;
+function splitJsArgs(argList: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let escaping = false;
+
+  for (let i = 0; i < argList.length; i++) {
+    const ch = argList[i];
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (ch === '\\') {
+      current += ch;
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ',') {
+      result.push(unescapeJsString(current.trim()));
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim().length > 0 || argList.trimEnd().endsWith(',')) {
+    result.push(unescapeJsString(current.trim()));
+  }
+  return result;
+}
+
+function isRandomizedMac(mac: string): boolean {
+  const secondChar = mac.charAt(1).toUpperCase();
+  return secondChar === '2' || secondChar === '6' || secondChar === 'A' || secondChar === 'E';
+}
+
+function scoreDeviceName(raw: string, mac: string, ip: string): number {
+  const v = raw.trim();
+  if (!v || v.length < 2 || v.length > 64) return -1;
+  if (v === ip || v.toUpperCase().replace(/-/g, ':') === mac) return -1;
+  if (/^InternetGatewayDevice\./i.test(v)) return -1;
+  if (/^(--|-|n\/?a|none|null|undefined|unknown|true|false|yes|no|all|any)$/i.test(v)) return -1;
+  if (/^(online|offline|active|inactive|connected|disconnected|idle)$/i.test(v)) return -1;
+  if (/^(dhcp|static|auto|manual|ipv4|ipv6|bridge|route|router|ap|sta|internet)$/i.test(v)) return -1;
+  if (/^(wifi|wi-fi|wireless|eth|ethernet|wired|lan|wan|2\.4g|5g|2\.4ghz|5ghz|dual)$/i.test(v)) return -1;
+  if (/^(ssid\d*|lan\d+|wlan\d+|wan\d+|br\d+|ppp\d*|ath\d+|wl\d+|port\d+)$/i.test(v)) return -1;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return -1;
+  if (/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(v)) return -1;
+  if (/^[0-9A-Fa-f:]+::[0-9A-Fa-f:]*$/.test(v)) return -1;
+  if (/^0x[0-9A-Fa-f]+$/i.test(v)) return -1;
+  if (/^\d+([.:/ -]\d+)*$/.test(v)) return -1;
+  if (/^\d+\s*(d|h|m|s|day|days|hr|hrs|min|mins|sec|secs)\b/i.test(v)) return -1;
+  if (!/[a-zA-Z\u0600-\u06FF]/.test(v)) return -1;
+
+  // Low-priority generic DHCP class / device type tokens (only use if no real HostName exists)
+  if (/^(android-dhcp|dhcpcd|udhcp|msft\s*\d|huawei:android|linux\b)/i.test(v)) return 12;
+  if (/^(other|normal|default|generic|device|host|client|pc|stb|computer|smartphone|phone|mobile|tablet|tv|console|iot|camera|printer)$/i.test(v)) {
+    return 10;
+  }
+
+  let score = 80;
+  if (/[\u0600-\u06FF]/.test(v)) score += 10;
+  if (/[-\s_]/.test(v) || /\d/.test(v)) score += 4;
+  return score;
+}
+
+function pickBestDeviceName(
+  args: string[],
+  mac: string,
+  ip: string,
+  isUserDeviceLayout: boolean
+): { name: string; score: number } {
+  let bestName = '';
+  let bestScore = -1;
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    const base = scoreDeviceName(raw, mac, ip);
+    if (base < 0) continue;
+
+    let adjusted = base;
+    if (isUserDeviceLayout && base >= 80) {
+      // Classic Huawei USERDevice layout:
+      // Domain(0), IpAddr(1), MacAddr(2), Port(3), IpType(4), DevType(5),
+      // DevStatus(6), PortType(7), Time(8), HostName(9), ..., UserDevAlias(11+)
+      if (i === 9) adjusted += 25;
+      else if (i >= 10) adjusted += 15;
+      else if (i === 5) adjusted -= 20; // DevType is lower priority than HostName
+    }
+
+    if (adjusted > bestScore) {
+      bestScore = adjusted;
+      bestName = raw.trim();
     }
   }
-  return `جهاز (${mac.slice(-5)})`;
+
+  if (bestScore >= 0 && bestName) {
+    return { name: bestName, score: bestScore };
+  }
+  return { name: `جهاز (${mac.slice(-5)})`, score: 0 };
+}
+
+function detectCategory(hostname: string): ConnectedDevice['category'] {
+  if (/tv|samsung.*tv|lg|tcl|sony|bravia|roku|chromecast|firetv|androidtv|webos/i.test(hostname)) {
+    return 'tv';
+  }
+  if (/iphone|android|galaxy|redmi|xiaomi|poco|oppo|realme|vivo|huawei|honor|infinix|tecno|oneplus|pixel|phone|sm-[agns]/i.test(hostname)) {
+    return 'phone';
+  }
+  if (/desktop|laptop|macbook|imac|pc-|win-|thinkpad|latitude|inspiron|pavilion|lenovo|dell|hp-|asus|acer|msi/i.test(hostname)) {
+    return 'laptop';
+  }
+  if (/tab|ipad|matepad/i.test(hostname)) {
+    return 'tablet';
+  }
+  if (/ps4|ps5|playstation|xbox|nintendo|switch/i.test(hostname)) {
+    return 'console';
+  }
+  return 'other';
+}
+
+function extractExplicitNameFromSnippet(
+  snippet: string,
+  mac: string,
+  ip: string
+): { name: string; score: number } | null {
+  const fieldPatterns: { regex: RegExp; bonus: number }[] = [
+    { regex: /["']?UserDevAlias["']?\s*[:=]\s*["']([^"']{1,64})["']/i, bonus: 35 },
+    { regex: /["']?(?:HostName|DeviceName|DevName|Alias)["']?\s*[:=]\s*["']([^"']{1,64})["']/i, bonus: 25 },
+    { regex: /["']?Name["']?\s*[:=]\s*["']([^"']{1,64})["']/i, bonus: 15 },
+  ];
+
+  let bestName = '';
+  let bestScore = -1;
+  for (const { regex, bonus } of fieldPatterns) {
+    const m = snippet.match(regex);
+    if (!m) continue;
+    const candidate = unescapeJsString(m[1]).trim();
+    const base = scoreDeviceName(candidate, mac, ip);
+    if (base < 0) continue;
+    const total = base + bonus;
+    if (total > bestScore) {
+      bestScore = total;
+      bestName = candidate;
+    }
+  }
+  if (bestScore >= 0) return { name: bestName, score: bestScore };
+  return null;
 }
 
 /**
  * Robust parser for Huawei DN8245V-56 / EchoLife device endpoints.
  * Handles USERDevice(...), USERDeviceNew(...), DhcpInfo(...), LanUserDevInfo(...),
  * and JSON/object-literal fallback rows containing IPv4 + MAC pairs.
+ * Merges duplicate MAC entries across all probed endpoints so real hostnames win.
  */
 export function parseHuaweiUserDevInfo(
   raw: string,
   blockedSet: Set<string> = new Set()
 ): ConnectedDevice[] {
-  const seen = new Set<string>();
-  const devices: ConnectedDevice[] = [];
+  const deviceMap = new Map<
+    string,
+    { device: ConnectedDevice; nameScore: number; hasSpecificPort: boolean }
+  >();
 
-  const pushDevice = (
+  const upsertDevice = (
     macRaw: string,
     ip: string,
     hostname: string,
+    nameScore: number,
     isOnline: boolean,
     portInfo: string
   ) => {
     const mac = macRaw.toUpperCase().replace(/-/g, ':');
-    if (seen.has(mac) || mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') return;
-    seen.add(mac);
+    if (mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') return;
 
-    const connectionType = /5g|ssid5|ssid2|wlan2/i.test(portInfo)
+    const hasSpecificPort = /5g|ssid5|ssid2|wlan2|^(lan|eth)|ethernet/i.test(portInfo);
+    const connectionType: ConnectedDevice['connectionType'] = /5g|ssid5|ssid2|wlan2/i.test(
+      portInfo
+    )
       ? 'wifi-5g'
       : /^(lan|eth)/i.test(portInfo) || /ethernet/i.test(portInfo)
       ? 'lan'
       : 'wifi-2.4g';
 
     const isBlocked = blockedSet.has(mac);
+    const signalLabel =
+      connectionType === 'lan'
+        ? 'كابل Ethernet'
+        : connectionType === 'wifi-5g'
+        ? 'Wi-Fi 5GHz'
+        : 'Wi-Fi 2.4GHz';
 
-    devices.push({
-      mac,
-      ip,
-      hostname,
-      connectionType,
-      category: /tv|samsung|lg|tcl|sony/i.test(hostname)
-        ? 'tv'
-        : /iphone|android|galaxy|redmi|xiaomi|oppo|realme|vivo|huawei|phone|pixel/i.test(
-            hostname
-          )
-        ? 'phone'
-        : /desktop|laptop|macbook|pc-|win-/i.test(hostname)
-        ? 'laptop'
-        : /tab|ipad/i.test(hostname)
-        ? 'tablet'
-        : /ps4|ps5|playstation|xbox/i.test(hostname)
-        ? 'console'
-        : 'other',
-      online: isOnline && !isBlocked,
-      blocked: isBlocked,
-      leaseOrUptime: isBlocked
+    const existing = deviceMap.get(mac);
+    if (existing) {
+      if (nameScore > existing.nameScore) {
+        existing.device.hostname = hostname;
+        existing.device.category = detectCategory(hostname);
+        existing.nameScore = nameScore;
+      }
+      if ((!existing.device.ip || existing.device.ip === '0.0.0.0') && ip && ip !== '0.0.0.0') {
+        existing.device.ip = ip;
+      }
+      if (!existing.hasSpecificPort && hasSpecificPort) {
+        existing.device.connectionType = connectionType;
+        existing.device.signalLabel = signalLabel;
+        existing.hasSpecificPort = true;
+      }
+      if (!isBlocked && isOnline && !existing.device.online) {
+        existing.device.online = true;
+        existing.device.leaseOrUptime = 'متصل الآن';
+      }
+      return;
+    }
+
+    const fallbackNote =
+      nameScore === 0 && isRandomizedMac(mac)
+        ? 'عنوان MAC خاص (اضغط القلم للتسمية)'
+        : isBlocked
         ? 'محظور من القائمة السوداء'
         : isOnline
         ? 'متصل الآن'
-        : 'غير متصل حالياً',
-      signalLabel:
-        connectionType === 'lan'
-          ? 'كابل Ethernet'
-          : connectionType === 'wifi-5g'
-          ? 'Wi-Fi 5GHz'
-          : 'Wi-Fi 2.4GHz',
+        : 'غير متصل حالياً';
+
+    deviceMap.set(mac, {
+      nameScore,
+      hasSpecificPort,
+      device: {
+        mac,
+        ip,
+        hostname,
+        connectionType,
+        category: detectCategory(hostname),
+        online: isOnline && !isBlocked,
+        blocked: isBlocked,
+        leaseOrUptime: fallbackNote,
+        signalLabel:
+          nameScore === 0 && isRandomizedMac(mac)
+            ? `${signalLabel} · MAC عشوائي`
+            : signalLabel,
+      },
     });
   };
 
-  // Pass 1: Huawei constructor tuples
+  // Pass 1: Huawei constructor tuples (quote-aware)
   const tupleRegex =
-    /new\s+(?:USERDevice|USERDeviceInfo|USERDeviceNew|stLanUserDevInfo|DhcpInfo|DHCPStaticInfo)\(([\s\S]*?)\)/g;
+    /new\s+(USERDevice|USERDeviceInfo|USERDeviceNew|stLanUserDevInfo|DhcpInfo|DHCPStaticInfo|DhcpHostInfo)\(([\s\S]*?)\)/g;
   let match: RegExpExecArray | null;
 
   while ((match = tupleRegex.exec(raw)) !== null) {
-    const args = match[1]
-      .split(',')
-      .map((s) => unescapeJsString(s.trim().replace(/^["']|["']$/g, '')));
+    const ctorName = match[1];
+    const args = splitJsArgs(match[2]);
     const ip = args.find((a) => /^\d{1,3}(\.\d{1,3}){3}$/.test(a)) || '0.0.0.0';
     const rawMac = args.find((a) => /^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a));
     if (!rawMac) continue;
-    const hostname = pickBestHostname(args, rawMac.toUpperCase().replace(/-/g, ':'), ip);
-    const isOnline = args.some((a) => a.toLowerCase() === 'online');
+    const mac = rawMac.toUpperCase().replace(/-/g, ':');
+    const isUserDevLayout =
+      /USERDevice/i.test(ctorName) &&
+      args.length >= 9 &&
+      /^InternetGatewayDevice\./i.test(args[0] || '');
+    const picked = pickBestDeviceName(args, mac, ip, isUserDevLayout);
+    const isOnline = args.some((a) => a.toLowerCase() === 'online' || a.toLowerCase() === 'active');
     const portInfo = args.find((a) => /ssid|wlan|lan|eth|wifi|5g/i.test(a)) || '';
-    pushDevice(rawMac, ip, hostname, isOnline, portInfo);
+    upsertDevice(mac, ip, picked.name, picked.score, isOnline, portInfo);
   }
 
-  // Pass 2: Fallback scan for any JSON/JS line containing both IPv4 (192.168.*) and MAC
-  if (devices.length === 0) {
-    const rowRegex =
-      /[^\n;{}]*?(\b192\.168\.\d{1,3}\.\d{1,3}\b)[^\n;{}]*?((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})[^\n;{}]*/g;
+  // Pass 2: Always run explicit key-value & IP+MAC line scan so DHCP/alias objects
+  // from any probed endpoint can upgrade missing/generic hostnames.
+  const rowPatterns = [
+    {
+      regex:
+        /[^\n;{}]*?(\b192\.168\.\d{1,3}\.\d{1,3}\b)[^\n;{}]*?((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})[^\n;{}]*/g,
+      ipGroup: 1,
+      macGroup: 2,
+    },
+    {
+      regex:
+        /[^\n;{}]*?((?:[0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2})[^\n;{}]*?(\b192\.168\.\d{1,3}\.\d{1,3}\b)[^\n;{}]*/g,
+      ipGroup: 2,
+      macGroup: 1,
+    },
+  ];
+  for (const { regex, ipGroup, macGroup } of rowPatterns) {
     let rMatch: RegExpExecArray | null;
-    while ((rMatch = rowRegex.exec(raw)) !== null) {
+    while ((rMatch = regex.exec(raw)) !== null) {
       const snippet = rMatch[0];
-      const ip = rMatch[1];
-      const mac = rMatch[2];
-      const quoted = Array.from(snippet.matchAll(/["']([^"']{2,48})["']/g)).map((m) =>
-        unescapeJsString(m[1])
-      );
-      const hostname = pickBestHostname(quoted, mac.toUpperCase().replace(/-/g, ':'), ip);
-      const isOnline = !/offline/i.test(snippet);
+      const ip = rMatch[ipGroup];
+      const mac = rMatch[macGroup].toUpperCase().replace(/-/g, ':');
+      const explicit = extractExplicitNameFromSnippet(snippet, mac, ip);
+      let chosenName = explicit?.name || '';
+      let chosenScore = explicit?.score ?? -1;
+
+      if (!explicit) {
+        const quoted = Array.from(snippet.matchAll(/["']([^"']{2,64})["']/g)).map((m) =>
+          unescapeJsString(m[1])
+        );
+        const fallbackPicked = pickBestDeviceName(quoted, mac, ip, false);
+        chosenName = fallbackPicked.name;
+        chosenScore = fallbackPicked.score;
+      }
+
+      const isOnline = !/offline|inactive/i.test(snippet);
       const portInfo = /5g|ssid5|ssid2/i.test(snippet)
         ? '5G'
         : /lan|eth/i.test(snippet)
         ? 'LAN'
         : 'WIFI';
-      pushDevice(mac, ip, hostname, isOnline, portInfo);
+      upsertDevice(mac, ip, chosenName, chosenScore, isOnline, portInfo);
     }
   }
 
-  return devices;
+  return Array.from(deviceMap.values()).map((entry) => entry.device);
 }
 
 /**
@@ -509,4 +800,295 @@ export function isScheduleCurrentlyActive(
     (schedule.days.includes(currentDay) && currentMinutes >= startMin) ||
     (Boolean(prevDay) && schedule.days.includes(prevDay!) && currentMinutes < endMin)
   );
+}
+
+export function buildRebootRequestSpec(
+  host: string,
+  noteOverride?: string
+): CommandLogEntry {
+  const base = getRouterBaseUrl(host);
+  return {
+    id: buildCommandId(),
+    timestamp: formatTimeNow(),
+    action: 'إعادة تشغيل الراوتر (ResetBoard)',
+    method: 'POST',
+    url: `${base}/html/ssmp/accoutcfg/set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard`,
+    body: 'x.X_HW_Token=<onttoken>',
+    statusNote: noteOverride || 'ينقطع الاتصال لمدة دقيقة إلى دقيقتين أثناء إعادة التشغيل.',
+  };
+}
+
+export function triggerNativeReboot(): { ok: boolean; message: string } | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.rebootRouter) return null;
+  try {
+    const raw = window.AndroidRouter.rebootRouter();
+    const parsed = JSON.parse(raw) as { ok?: boolean; message?: string };
+    return {
+      ok: Boolean(parsed.ok),
+      message: parsed.message || (parsed.ok ? 'تم إرسال أمر إعادة التشغيل.' : 'تعذّر إعادة التشغيل.'),
+    };
+  } catch {
+    return { ok: false, message: 'فشل إرسال أمر إعادة التشغيل للراوتر.' };
+  }
+}
+
+export function applyNativeParentalSchedule(
+  schedule: AccessSchedule
+): { ok: boolean; message: string } | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.applyParentalSchedule) return null;
+  try {
+    const daysCsv = schedule.days.join(',');
+    const raw = window.AndroidRouter.applyParentalSchedule(
+      schedule.deviceMac,
+      schedule.mode,
+      schedule.startTime,
+      schedule.endTime,
+      daysCsv,
+      schedule.enabled
+    );
+    const parsed = JSON.parse(raw) as { ok?: boolean; message?: string };
+    return {
+      ok: Boolean(parsed.ok),
+      message:
+        parsed.message ||
+        (parsed.ok ? 'تم إرسال الجدول الزمني للراوتر.' : 'تعذّر تطبيق الجدول على الراوتر.'),
+    };
+  } catch {
+    return { ok: false, message: 'فشل إرسال الجدول الزمني للراوتر.' };
+  }
+}
+
+function firstMatch(text: string, patterns: RegExp[]): string {
+  for (const p of patterns) {
+    const m = text.match(p);
+    if (m && m[1] && m[1].trim() && m[1].trim() !== '--') {
+      return unescapeJsString(m[1]).trim();
+    }
+  }
+  return '—';
+}
+
+function formatKbpsToMbps(val: string): string {
+  const num = Number(val.replace(/[^\d.]/g, ''));
+  if (!Number.isFinite(num) || num <= 0) return '—';
+  // Huawei DSL rates are often in kbps when > 500
+  const mbps = num > 500 ? num / 1000 : num;
+  return mbps.toFixed(1);
+}
+
+/**
+ * Honestly extracts whatever WAN/DSL/DeviceInfo fields the router exposes.
+ * Returns '—' when a firmware build hides a metric instead of inventing fake numbers.
+ */
+export function parseHuaweiLineStats(raw: string, diag?: string): LineStats {
+  const model = firstMatch(raw, [
+    /ProductName["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
+    /DeviceType["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
+    /ModelName["']?\s*[:=]\s*["']([^"']{3,48})["']/i,
+  ]);
+  const firmware = firstMatch(raw, [
+    /SoftwareVersion["']?\s*[:=]\s*["']([^"']{3,64})["']/i,
+    /SoftVersion["']?\s*[:=]\s*["']([^"']{3,64})["']/i,
+  ]);
+  const uptime = firstMatch(raw, [
+    /UpTime["']?\s*[:=]\s*["']([^"']{2,40})["']/i,
+    /SysUpTime["']?\s*[:=]\s*["']([^"']{2,40})["']/i,
+  ]);
+  const wanIp = firstMatch(raw, [
+    /ExternalIPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+    /IPv4IPAddress["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+  ]);
+  const dns = firstMatch(raw, [
+    /DNSServers["']?\s*[:=]\s*["']([^"']{7,48})["']/i,
+    /IPv4PrimaryDNS["']?\s*[:=]\s*["'](\d{1,3}(?:\.\d{1,3}){3})["']/i,
+  ]);
+
+  const downRaw = firstMatch(raw, [
+    /DownstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /DownstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /RxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
+  ]);
+  const upRaw = firstMatch(raw, [
+    /UpstreamCurrRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /UpstreamRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /TxPower["']?\s*[:=]\s*["']?(-?\d+(?:\.\d+)?)/i,
+  ]);
+  const maxDownRaw = firstMatch(raw, [
+    /DownstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+  const maxUpRaw = firstMatch(raw, [
+    /UpstreamMaxRate["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+  const snrDownDb = firstMatch(raw, [
+    /DownstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /SNRDown["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+  const snrUpDb = firstMatch(raw, [
+    /UpstreamNoiseMargin["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+    /SNRUp["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+  const attenuationDownDb = firstMatch(raw, [
+    /DownstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+  const attenuationUpDb = firstMatch(raw, [
+    /UpstreamAttenuation["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i,
+  ]);
+
+  const isConnected = wanIp !== '—' || /connected/i.test(raw);
+  return {
+    model: model === '—' ? 'Huawei DN8245V-56' : model,
+    firmware,
+    uptime,
+    wanIp,
+    dns,
+    downSpeedMbps: downRaw === '—' ? '—' : formatKbpsToMbps(downRaw),
+    upSpeedMbps: upRaw === '—' ? '—' : formatKbpsToMbps(upRaw),
+    maxDownMbps: maxDownRaw === '—' ? '—' : formatKbpsToMbps(maxDownRaw),
+    maxUpMbps: maxUpRaw === '—' ? '—' : formatKbpsToMbps(maxUpRaw),
+    snrDownDb,
+    snrUpDb,
+    attenuationDownDb,
+    attenuationUpDb,
+    statusLabel: isConnected ? 'متصل بالإنترنت' : 'تمت القراءة (بعض القيم مخفية من الفيرموير)',
+    sourceDiag: diag,
+  };
+}
+
+export function fetchLiveLineStats(): LineStats | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.getLineStatsRaw) return null;
+  try {
+    const rawJson = window.AndroidRouter.getLineStatsRaw();
+    const parsed = JSON.parse(rawJson) as { ok?: boolean; raw?: string; diag?: string };
+    return parseHuaweiLineStats(parsed.raw || '', parsed.diag);
+  } catch {
+    return null;
+  }
+}
+
+export function parseHuaweiWifiInfo(raw: string): WifiNetworkInfo[] {
+  const results: WifiNetworkInfo[] = [];
+  const ctorRegex = /new\s+(?:stWlan|WlanInfo|stWlanInfo|stWifiBasic)\(([\s\S]*?)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = ctorRegex.exec(raw)) !== null) {
+    const args = splitJsArgs(match[1]);
+    const domain = args[0] || '';
+    const idxMatch = domain.match(/WLANConfiguration\.(\d+)/i);
+    const idx = idxMatch ? Number(idxMatch[1]) : results.length + 1;
+    // Only keep main 2.4GHz (1) and 5GHz (5) or first two SSIDs
+    if (results.some((r) => r.index === idx)) continue;
+    const is5g = idx >= 5 || /5g/i.test(args.join(' '));
+    const ssid =
+      args.find(
+        (a, i) =>
+          i > 0 &&
+          a.length >= 2 &&
+          a.length <= 32 &&
+          !/^(InternetGatewayDevice|true|false|0|1|auto|none|open|wpa|tkip|aes|both|up|down|disabled|enabled)/i.test(
+            a
+          ) &&
+          !/^\d+$/.test(a) &&
+          !/^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$/.test(a)
+      ) || '';
+    if (!ssid) continue;
+    const joined = args.join(' ');
+    const hidden = /hide|hidden/i.test(joined) && /"1"|'1'|true/i.test(joined);
+    const security = /wpa3/i.test(joined)
+      ? 'WPA3'
+      : /wpa2|11i/i.test(joined)
+      ? 'WPA2-PSK'
+      : /wpa/i.test(joined)
+      ? 'WPA-PSK'
+      : 'مشفر';
+    results.push({
+      index: idx,
+      bandLabel: is5g ? 'Wi-Fi 5GHz' : 'Wi-Fi 2.4GHz',
+      ssid,
+      password: '',
+      enabled: !/disabled/i.test(joined),
+      hidden,
+      channel: 'تلقائي',
+      security,
+    });
+    if (results.length >= 2) break;
+  }
+  return results;
+}
+
+export function fetchLiveWifiInfo(): WifiNetworkInfo[] | null {
+  if (!hasNativeAndroidBridge() || !window.AndroidRouter?.getWifiInfoRaw) return null;
+  try {
+    const rawJson = window.AndroidRouter.getWifiInfoRaw();
+    const parsed = JSON.parse(rawJson) as { ok?: boolean; raw?: string };
+    if (!parsed.raw) return null;
+    return parseHuaweiWifiInfo(parsed.raw);
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeGithubRepo(input: string): string {
+  return input
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Fetches real release download counts directly from the public GitHub Releases API.
+ * No API key required for public repositories.
+ */
+export async function fetchGithubReleases(repoInput: string): Promise<{
+  releases: GitHubReleaseInfo[];
+  totalDownloads: number;
+}> {
+  const slug = normalizeGithubRepo(repoInput);
+  if (!slug || !/^[^/\s]+\/[^/\s]+$/.test(slug)) {
+    throw new Error('اكتب اسم المستودع بصيغة owner/repo (مثال: mosharf104-png/we-router).');
+  }
+
+  const res = await fetch(`https://api.github.com/repos/${slug}/releases`, {
+    headers: { Accept: 'application/vnd.github+json' },
+  });
+
+  if (res.status === 404) {
+    throw new Error('لم يتم العثور على المستودع. تأكد أنه Public وأن الاسم صحيح.');
+  }
+  if (!res.ok) {
+    throw new Error(`تعذّر جلب بيانات التحميلات من GitHub (كود ${res.status}).`);
+  }
+
+  const data = (await res.json()) as {
+    tag_name?: string;
+    name?: string;
+    published_at?: string;
+    html_url?: string;
+    assets?: {
+      name?: string;
+      download_count?: number;
+      size?: number;
+      browser_download_url?: string;
+    }[];
+  }[];
+
+  const releases: GitHubReleaseInfo[] = (Array.isArray(data) ? data : []).map((r) => {
+    const assets = (r.assets || []).map((a) => ({
+      name: a.name || 'asset',
+      downloadCount: Number(a.download_count || 0),
+      sizeBytes: Number(a.size || 0),
+      downloadUrl: a.browser_download_url || '',
+    }));
+    const releaseTotal = assets.reduce((sum, a) => sum + a.downloadCount, 0);
+    return {
+      tagName: r.tag_name || 'release',
+      name: r.name || r.tag_name || 'إصدار',
+      publishedAt: r.published_at || '',
+      htmlUrl: r.html_url || `https://github.com/${slug}/releases`,
+      assets,
+      totalDownloads: releaseTotal,
+    };
+  });
+
+  const totalDownloads = releases.reduce((sum, r) => sum + r.totalDownloads, 0);
+  return { releases, totalDownloads };
 }

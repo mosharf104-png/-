@@ -1,15 +1,26 @@
 import { useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  Ban,
+  CalendarClock,
   Check,
+  Clock,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
+  Gauge,
   Globe,
+  HardDrive,
+  Home,
+  Network,
   RefreshCw,
+  Shield,
+  Smartphone,
+  Wifi,
 } from 'lucide-react';
-import { RouterCredentials } from '../types/router';
+import { RouterCredentials, RouterShortcut } from '../types/router';
 import { ROUTER_SHORTCUTS } from '../data/huaweiDn8245v';
 import {
   getRouterBaseUrl,
@@ -22,6 +33,33 @@ interface RouterWebViewProps {
   credentials: RouterCredentials;
   initialPath: string;
 }
+
+const SHORTCUT_ICONS = {
+  home: Home,
+  devices: Smartphone,
+  wifi: Wifi,
+  'mac-filter': Ban,
+  parental: CalendarClock,
+  stats: Activity,
+  qos: Gauge,
+  dhcp: Globe,
+  firewall: Shield,
+  'port-forward': Network,
+  time: Clock,
+  backup: HardDrive,
+} as const;
+
+const SHORTCUT_COLORS: Record<RouterShortcut['color'], string> = {
+  violet: 'bg-violet-50 text-violet-700',
+  blue: 'bg-sky-50 text-sky-700',
+  emerald: 'bg-emerald-50 text-emerald-700',
+  amber: 'bg-amber-50 text-amber-700',
+  rose: 'bg-rose-50 text-rose-700',
+  cyan: 'bg-cyan-50 text-cyan-700',
+  indigo: 'bg-indigo-50 text-indigo-700',
+  teal: 'bg-teal-50 text-teal-700',
+  orange: 'bg-orange-50 text-orange-700',
+};
 
 export function RouterWebView({ credentials, initialPath }: RouterWebViewProps) {
   const [currentPath, setCurrentPath] = useState(initialPath || '/');
@@ -50,7 +88,7 @@ export function RouterWebView({ credentials, initialPath }: RouterWebViewProps) 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              صفحة الراوتر الأصلية (حل بديل)
+              صفحة الراوتر الأصلية
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 font-mono dir-ltr text-right">
               {fullUrl}
@@ -62,7 +100,7 @@ export function RouterWebView({ credentials, initialPath }: RouterWebViewProps) 
               <button
                 type="button"
                 onClick={() => openNativeRouterWeb(currentPath)}
-                className="min-h-[42px] px-4 rounded-xl bg-[#5B2D90] hover:bg-[#4A2277] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[42px] px-4 rounded-xl bg-[#5B2D90] hover:bg-[#4A2277] active:scale-[0.98] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Globe className="w-4 h-4" />
                 <span>فتح صفحة الراوتر داخل التطبيق</span>
@@ -156,36 +194,54 @@ export function RouterWebView({ credentials, initialPath }: RouterWebViewProps) 
           </div>
         </div>
 
-        {/* Shortcut Navigation Buttons */}
-        <div className="flex flex-wrap gap-2 pt-1">
-          {ROUTER_SHORTCUTS.map((sc) => (
-            <button
-              key={sc.id}
-              type="button"
-              onClick={() => {
-                setCurrentPath(sc.path);
-                if (nativeMode) openNativeRouterWeb(sc.path);
-              }}
-              className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
-                currentPath === sc.path
-                  ? 'bg-[#F3EEF9] border-[#5B2D90]/40 text-[#5B2D90]'
-                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-              }`}
-            >
-              {sc.label}
-            </button>
-          ))}
+        {/* Colorful Shortcuts Grid */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100">
+          {ROUTER_SHORTCUTS.map((sc) => {
+            const Icon = SHORTCUT_ICONS[sc.id as keyof typeof SHORTCUT_ICONS] || Globe;
+            const selected = currentPath === sc.path;
+            return (
+              <button
+                key={sc.id}
+                type="button"
+                onClick={() => {
+                  setCurrentPath(sc.path);
+                  if (nativeMode) openNativeRouterWeb(sc.path);
+                }}
+                className={`p-3 rounded-xl border text-right flex items-start gap-3 transition-all active:scale-[0.98] ${
+                  selected
+                    ? 'bg-[#F3EEF9] border-[#5B2D90]/40'
+                    : 'bg-slate-50/70 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                    SHORTCUT_COLORS[sc.color]
+                  }`}
+                >
+                  <Icon className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                    {sc.label}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-1">
+                    {sc.description}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </section>
 
       {nativeMode ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-2">
           <p className="text-sm font-bold text-slate-900">
             اختر أي قسم بالأعلى لفتحه مباشرة داخل التطبيق
           </p>
           <p className="text-xs text-slate-500 leading-relaxed max-w-md mx-auto">
-            تفتح صفحة الراوتر الأصلية كشاشة داخلية مع زر «رجوع للتطبيق» عشان تقدر تعدّل
-            إعدادات متقدمة (زي QoS أو الرقابة الأبوية) وترجع فوراً لواجهتنا العربية.
+            تفتح صفحة الراوتر الأصلية كشاشة داخلية مع زر «رجوع للتطبيق» عشان تعدّل
+            الإعدادات المتقدمة وترجع فوراً لواجهتنا العربية.
           </p>
         </div>
       ) : (

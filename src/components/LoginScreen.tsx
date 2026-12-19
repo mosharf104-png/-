@@ -276,14 +276,16 @@ export function LoginScreen({
                   {loading ? 'جاري محاولة الاتصال بالراوتر...' : 'اتصال بالراوتر'}
                 </button>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => onEnterPreview(currentCreds)}
-                    className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-sm transition-colors"
-                  >
-                    تجربة الواجهة (وضع معاينة)
-                  </button>
+                <div className={`grid grid-cols-1 gap-2.5 ${nativeMode ? '' : 'sm:grid-cols-2'}`}>
+                  {!nativeMode && (
+                    <button
+                      type="button"
+                      onClick={() => onEnterPreview(currentCreds)}
+                      className="w-full min-h-[46px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold text-sm transition-colors"
+                    >
+                      تجربة الواجهة (وضع معاينة)
+                    </button>
+                  )}
 
                   <button
                     type="button"

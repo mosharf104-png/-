@@ -11,8 +11,8 @@ android {
         applicationId = "com.werouter.dn8245v"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.0.1"
+        versionCode = 9
+        versionName = "3.0.0"
     }
 
     signingConfigs {

@@ -4,7 +4,9 @@ import {
   ConnectedDevice,
   DayCode,
   FeatureSupportItem,
+  LineStats,
   RouterShortcut,
+  WifiNetworkInfo,
 } from '../types/router';
 
 export const DAY_OPTIONS: { code: DayCode; label: string; jsDay: number }[] = [
@@ -183,36 +185,168 @@ export const ROUTER_SHORTCUTS: RouterShortcut[] = [
     label: 'الصفحة الرئيسية',
     path: '/',
     description: 'شاشة الدخول والحالة العامة للراوتر.',
+    color: 'violet',
   },
   {
     id: 'devices',
     label: 'الأجهزة المتصلة',
     path: '/html/bbsp/userdevinfo/userdevinfo.asp',
     description: 'قائمة الهواتف والكمبيوترات المتصلة بالشبكة.',
+    color: 'blue',
+  },
+  {
+    id: 'wifi',
+    label: 'واي فاي 2.4G / 5G',
+    path: '/html/amp/wlanbasic/WlanBasic.asp',
+    description: 'تغيير اسم الشبكة وكلمة السر وإخفاء الـ SSID.',
+    color: 'emerald',
   },
   {
     id: 'mac-filter',
     label: 'حظر MAC (واي فاي)',
     path: '/html/bbsp/wlanmacfilter/wlanmacfilter.asp',
     description: 'إضافة وإزالة الأجهزة من القائمة السوداء.',
+    color: 'rose',
   },
   {
     id: 'parental',
     label: 'الرقابة الأبوية',
     path: '/html/bbsp/parentalctrl/parentalctrlstatus.asp',
     description: 'تحديد أوقات فصل الإنترنت عن أجهزة محددة.',
-  },
-  {
-    id: 'qos',
-    label: 'إعدادات QoS',
-    path: '/html/bbsp/qosspdt/qosspdt.asp',
-    description: 'ضبط أولويات الشبكة والبدائل المتاحة للسرعة.',
+    color: 'amber',
   },
   {
     id: 'stats',
-    label: 'إحصائيات الـ WAN',
+    label: 'حالة الخط والـ WAN',
     path: '/html/bbsp/waninfo/waninfo.asp',
-    description: 'إجمالي بيانات الخط فقط (دون تفصيل لكل جهاز).',
+    description: 'سرعة الخط وعنوان الـ IP الخارجي وإحصائيات الـ WAN.',
+    color: 'cyan',
+  },
+  {
+    id: 'qos',
+    label: 'أولوية السرعة QoS',
+    path: '/html/bbsp/qosspdt/qosspdt.asp',
+    description: 'ضبط أولويات الشبكة والبدائل المتاحة للسرعة.',
+    color: 'orange',
+  },
+  {
+    id: 'dhcp',
+    label: 'خادم DHCP و DNS',
+    path: '/html/bbsp/dhcpservercfg/dhcp2.asp',
+    description: 'ضبط نطاق العناوين وخوادم DNS للشبكة المنزلية.',
+    color: 'indigo',
+  },
+  {
+    id: 'firewall',
+    label: 'جدار الحماية والأمان',
+    path: '/html/bbsp/firewalllevel/firewalllevel.asp',
+    description: 'مستوى الحماية ومنع الوصول الخارجي غير المرغوب.',
+    color: 'teal',
+  },
+  {
+    id: 'port-forward',
+    label: 'فتح البورتات',
+    path: '/html/bbsp/portmapping/portmapping.asp',
+    description: 'Port Forwarding للألعاب أو الكاميرات المنزلية.',
+    color: 'blue',
+  },
+  {
+    id: 'time',
+    label: 'توقيت الراوتر (مصر)',
+    path: '/html/ssmp/sntpmngt/sntpmngt.asp',
+    description: 'ضبط الوقت والمنطقة الزمنية لدقة الجدولة.',
+    color: 'violet',
+  },
+  {
+    id: 'backup',
+    label: 'النسخ الاحتياطي وإعادة التشغيل',
+    path: '/html/ssmp/cfgfile/cfgfile.asp',
+    description: 'حفظ نسخة من إعدادات الراوتر أو استعادتها.',
+    color: 'emerald',
+  },
+];
+
+export const PREVIEW_LINE_STATS: LineStats = {
+  model: 'Huawei DN8245V-56 (WE)',
+  firmware: 'V500R022C10SPC200 (معاينة)',
+  uptime: '3 أيام · 14 ساعة',
+  wanIp: '156.210.48.92',
+  dns: '163.121.128.134',
+  downSpeedMbps: '30.4',
+  upSpeedMbps: '3.2',
+  maxDownMbps: '68.5',
+  maxUpMbps: '18.4',
+  snrDownDb: '14.2',
+  snrUpDb: '12.6',
+  attenuationDownDb: '18.5',
+  attenuationUpDb: '9.1',
+  statusLabel: 'متصل (VDSL2 — معاينة)',
+};
+
+export const PREVIEW_WIFI_NETWORKS: WifiNetworkInfo[] = [
+  {
+    index: 1,
+    bandLabel: 'Wi-Fi 2.4GHz',
+    ssid: 'WE_Home_2.4G',
+    password: '••••••••',
+    enabled: true,
+    hidden: false,
+    channel: 'تلقائي (6)',
+    security: 'WPA2-PSK',
+  },
+  {
+    index: 5,
+    bandLabel: 'Wi-Fi 5GHz',
+    ssid: 'WE_Home_5G',
+    password: '••••••••',
+    enabled: true,
+    hidden: false,
+    channel: 'تلقائي (36)',
+    security: 'WPA2-PSK',
+  },
+];
+
+export const DN8245V_HARDWARE_FEATURES: {
+  id: string;
+  title: string;
+  detail: string;
+  color: 'violet' | 'blue' | 'emerald' | 'amber' | 'cyan' | 'rose';
+}[] = [
+  {
+    id: 'dual-band',
+    title: 'Dual-Band AC1200',
+    detail: 'يبث شبكتي 2.4GHz للمدى البعيد و5GHz للسرعة العالية معاً.',
+    color: 'violet',
+  },
+  {
+    id: 'vdsl',
+    title: 'VDSL2 Super Vectoring',
+    detail: 'يدعم بروفايل 35b للوصول لسرعات WE العالية على خطوط النحاس.',
+    color: 'blue',
+  },
+  {
+    id: 'gigabit',
+    title: '4 منافذ Gigabit LAN',
+    detail: 'سرعة سلكية حتى 1000 Mbps للكمبيوتر والبلايستيشن والشاشة.',
+    color: 'emerald',
+  },
+  {
+    id: 'usb',
+    title: 'منفذ USB ومشاركة الملفات',
+    detail: 'توصيل فلاشة أو هارد خارجي لمشاركته على الشبكة المنزلية (DLNA/Samba).',
+    color: 'amber',
+  },
+  {
+    id: 'multi-ssid',
+    title: 'شبكات ضيوف متعددة',
+    detail: 'إنشاء شبكة إضافية للضيوف معزولة عن أجهزتك الشخصية.',
+    color: 'cyan',
+  },
+  {
+    id: 'security',
+    title: 'جدار حماية ورقابة أبوية',
+    detail: 'فلترة MAC وجدولة زمنية لفصل النت وحماية الشبكة من التطفل.',
+    color: 'rose',
   },
 ];
 

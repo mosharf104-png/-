@@ -29,6 +29,8 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 import java.security.SecureRandom
@@ -54,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private var lastUsername: String = "admin"
     private var lastPassword: String = ""
     private var rawAutoFilled: Boolean = false
+    private var protectedMac: String = ""
+    private var lastFilterPolicy: String = "blacklist"
 
     private val cookieJar = ConcurrentHashMap<String, String>()
 
@@ -383,11 +387,36 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidRouterBridge {
 
         @JavascriptInterface
-        fun getVersionName(): String = "2.0.1"
+        fun getVersionName(): String = "3.0.0"
 
         @JavascriptInterface
         fun openRouterWeb(path: String) {
             runOnUiThread { showRawRouter(path) }
+        }
+
+        @JavascriptInterface
+        fun getLocalIpAddress(): String {
+            return try {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+                for (intf in interfaces) {
+                    if (!intf.isUp || intf.isLoopback) continue
+                    val addrs = intf.inetAddresses ?: continue
+                    for (addr in addrs) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (isPrivateLanHost(ip)) return ip
+                        }
+                    }
+                }
+                ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun setProtectedMac(mac: String) {
+            protectedMac = mac.trim().uppercase().replace("-", ":")
         }
 
         @JavascriptInterface
@@ -501,10 +530,27 @@ class MainActivity : AppCompatActivity() {
                 diagSummary.append("/wlanmacfilter.asp -> ").append(macCode)
                     .append(" (").append(macRaw.length).append(" bytes)")
 
+                val enabledMatch = Regex("""WlanMacFilterRight["']?\s*[:=]\s*["']?([01])""", RegexOption.IGNORE_CASE)
+                    .find(macRaw)
+                val policyMatch = Regex("""MacFilterPolicy["']?\s*[:=]\s*["']?([01])""", RegexOption.IGNORE_CASE)
+                    .find(macRaw)
+                    ?: Regex("""FilterMode["']?\s*[:=]\s*["']?([01])""", RegexOption.IGNORE_CASE)
+                        .find(macRaw)
+                val filterPolicy = when {
+                    enabledMatch?.groupValues?.get(1) == "0" -> "off"
+                    policyMatch?.groupValues?.get(1) == "1" -> "whitelist"
+                    policyMatch?.groupValues?.get(1) == "0" -> "blacklist"
+                    else -> ""
+                }
+                if (filterPolicy.isNotEmpty()) {
+                    lastFilterPolicy = filterPolicy
+                }
+
                 JSONObject().apply {
                     put("ok", probeArray.length() > 0)
                     put("devicesRaw", combinedDevices.toString())
                     put("macFilterRaw", macRaw)
+                    put("filterPolicy", filterPolicy)
                     put("diag", diagSummary.toString())
                     put("probes", probeArray)
                 }.toString()
@@ -521,6 +567,20 @@ class MainActivity : AppCompatActivity() {
         fun setMacBlocked(mac: String, block: Boolean): String {
             return try {
                 val normalizedMac = mac.trim().uppercase().replace("-", ":")
+                if (protectedMac.isNotEmpty() && normalizedMac == protectedMac) {
+                    if (lastFilterPolicy == "blacklist" && block) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "ممنوع: هذا هو جهازك المفتوح منه التطبيق ومحمي من الحظر.")
+                        }.toString()
+                    }
+                    if (lastFilterPolicy == "whitelist" && !block) {
+                        return JSONObject().apply {
+                            put("ok", false)
+                            put("message", "ممنوع: لا يمكن إزالة جهازك المحمي من القائمة البيضاء.")
+                        }.toString()
+                    }
+                }
                 val (_, pageHtml) = routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
                 val token = extractOntToken(pageHtml)
                 if (token.isEmpty()) {
@@ -589,6 +649,243 @@ class MainActivity : AppCompatActivity() {
                 JSONObject().apply {
                     put("ok", false)
                     put("message", "فشل تنفيذ الأمر: ${e.message}")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun setMacFilterMode(policy: String): String {
+            return try {
+                val normalized = policy.lowercase()
+                val isOff = normalized == "off"
+                val isWhitelist = normalized == "whitelist"
+                val (_, pageHtml) = routerRequest("/html/bbsp/wlanmacfilter/wlanmacfilter.asp")
+                val token = extractOntToken(pageHtml)
+                if (token.isEmpty()) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put(
+                            "message",
+                            "تعذّر استخراج رمز onttoken لتغيير الوضع. افتح «صفحة الراوتر ← حظر MAC» لتغيير القائمة يدوياً."
+                        )
+                    }.toString()
+                }
+                val fields = mutableListOf<String>()
+                if (isOff) {
+                    fields.add("x.WlanMacFilterRight=0")
+                } else {
+                    fields.add("x.WlanMacFilterRight=1")
+                    fields.add("x.MacFilterPolicy=" + if (isWhitelist) "1" else "0")
+                }
+                fields.add("x.X_HW_Token=" + URLEncoder.encode(token, "UTF-8"))
+                val (code, _) = routerRequest(
+                    "/html/bbsp/wlanmacfilter/set.cgi?x=InternetGatewayDevice.X_HW_Security&RequestFile=html/bbsp/wlanmacfilter/wlanmacfilter.asp",
+                    "POST",
+                    fields.joinToString("&")
+                )
+                if (code in 200..399) {
+                    lastFilterPolicy = when {
+                        isOff -> "off"
+                        isWhitelist -> "whitelist"
+                        else -> "blacklist"
+                    }
+                }
+                JSONObject().apply {
+                    put("ok", code in 200..399)
+                    put(
+                        "message",
+                        if (code in 200..399) {
+                            when {
+                                isOff -> "تم إيقاف فلترة MAC على الراوتر بالكامل."
+                                isWhitelist -> "تم تفعيل وضع القائمة البيضاء (Whitelist) على الراوتر."
+                                else -> "تم تفعيل وضع القائمة السوداء (Blacklist) على الراوتر."
+                            }
+                        } else {
+                            "رفض الراوتر تغيير وضع القائمة (كود $code). يمكنك تغييره من «صفحة الراوتر ← حظر MAC»."
+                        }
+                    )
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", "تعذّر تغيير وضع القائمة: ${e.message}")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getLineStatsRaw(): String {
+            return try {
+                val paths = listOf(
+                    "/html/ssmp/deviceinfo/deviceinfo.asp",
+                    "/html/bbsp/waninfo/waninfo.asp",
+                    "/html/bbsp/common/wan_list.asp",
+                    "/html/amp/xponinfo/xponinfo.asp",
+                    "/html/bbsp/common/wan_list_info.asp"
+                )
+                val combined = StringBuilder()
+                val diag = StringBuilder()
+                var anyOk = false
+                for (path in paths) {
+                    try {
+                        val (code, body) = routerRequest(path, "GET")
+                        diag.append(path).append(" -> ").append(code)
+                            .append(" (").append(body.length).append("b)\n")
+                        if (code in 200..299 && body.isNotBlank()) {
+                            anyOk = true
+                            combined.append("\n<!-- ").append(path).append(" -->\n").append(body)
+                        }
+                    } catch (e: Exception) {
+                        diag.append(path).append(" -> ERR: ").append(e.message).append("\n")
+                    }
+                }
+                JSONObject().apply {
+                    put("ok", anyOk)
+                    put("raw", combined.toString())
+                    put("diag", diag.toString())
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("raw", "")
+                    put("diag", e.message ?: "error")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getWifiInfoRaw(): String {
+            return try {
+                val paths = listOf(
+                    "/html/amp/wlanbasic/WlanBasic.asp",
+                    "/html/amp/wlanbasic/simplewificfg.asp",
+                    "/html/amp/wlaninfo/wlaninfo.asp"
+                )
+                val combined = StringBuilder()
+                val diag = StringBuilder()
+                var anyOk = false
+                for (path in paths) {
+                    try {
+                        val (code, body) = routerRequest(path, "GET")
+                        diag.append(path).append(" -> ").append(code)
+                            .append(" (").append(body.length).append("b)\n")
+                        if (code in 200..299 && body.isNotBlank()) {
+                            anyOk = true
+                            combined.append("\n<!-- ").append(path).append(" -->\n").append(body)
+                        }
+                    } catch (e: Exception) {
+                        diag.append(path).append(" -> ERR: ").append(e.message).append("\n")
+                    }
+                }
+                JSONObject().apply {
+                    put("ok", anyOk)
+                    put("raw", combined.toString())
+                    put("diag", diag.toString())
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("raw", "")
+                    put("diag", e.message ?: "error")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun rebootRouter(): String {
+            return try {
+                val tokenSources = listOf(
+                    "/html/ssmp/accoutcfg/ontmngt.asp",
+                    "/html/ssmp/reset/reset.asp"
+                )
+                var token = ""
+                var reqFile = "html/ssmp/accoutcfg/ontmngt.asp"
+                for (src in tokenSources) {
+                    try {
+                        val (code, html) = routerRequest(src, "GET")
+                        if (code in 200..299) {
+                            val found = extractOntToken(html)
+                            if (found.isNotEmpty()) {
+                                token = found
+                                reqFile = src.removePrefix("/")
+                                break
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+                if (token.isEmpty()) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("message", "تعذّر استخراج رمز onttoken لإعادة التشغيل. افتح «النسخ الاحتياطي وإعادة التشغيل» من تبويب الراوتر.")
+                    }.toString()
+                }
+                val body = "x.X_HW_Token=" + URLEncoder.encode(token, "UTF-8")
+                val (code, _) = routerRequest(
+                    "/html/ssmp/accoutcfg/set.cgi?x=InternetGatewayDevice.X_HW_DEBUG.SMP.DM.ResetBoard&RequestFile=$reqFile",
+                    "POST",
+                    body
+                )
+                JSONObject().apply {
+                    put("ok", code in 200..399)
+                    put(
+                        "message",
+                        if (code in 200..399) "تم إرسال أمر إعادة التشغيل! سينقطع الواي فاي لمدة دقيقة إلى دقيقتين ثم يعود."
+                        else "رفض الراوتر أمر إعادة التشغيل (كود $code). جرّب من تبويب الراوتر."
+                    )
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", "تعذّر إعادة التشغيل: ${e.message}")
+                }.toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun applyParentalSchedule(
+            mac: String,
+            mode: String,
+            startTime: String,
+            endTime: String,
+            daysCsv: String,
+            enabled: Boolean
+        ): String {
+            return try {
+                val normalizedMac = mac.trim().uppercase().replace("-", ":")
+                val (_, pageHtml) = routerRequest("/html/bbsp/parentalctrl/parentalctrltime.asp")
+                val token = extractOntToken(pageHtml)
+                if (token.isEmpty()) {
+                    return JSONObject().apply {
+                        put("ok", false)
+                        put("message", "لم يرجع الراوتر رمز onttoken لصفحة الرقابة الأبوية. افتح «الرقابة الأبوية» من تبويب الراوتر.")
+                    }.toString()
+                }
+                val body = listOf(
+                    "x.MAC=" + URLEncoder.encode(normalizedMac, "UTF-8"),
+                    "x.Mode=" + URLEncoder.encode(mode, "UTF-8"),
+                    "x.StartTime=" + URLEncoder.encode(startTime, "UTF-8"),
+                    "x.EndTime=" + URLEncoder.encode(endTime, "UTF-8"),
+                    "x.RepeatDay=" + URLEncoder.encode(daysCsv, "UTF-8"),
+                    "x.Enable=" + if (enabled) "1" else "0",
+                    "x.X_HW_Token=" + URLEncoder.encode(token, "UTF-8")
+                ).joinToString("&")
+                val (code, _) = routerRequest(
+                    "/html/bbsp/parentalctrl/parentalctrltime.asp",
+                    "POST",
+                    body
+                )
+                JSONObject().apply {
+                    put("ok", code in 200..399)
+                    put(
+                        "message",
+                        if (code in 200..399) "تم إرسال الجدول الزمني للراوتر (تحقق من تفعيله داخل صفحة الرقابة الأبوية)."
+                        else "رفض الراوتر حفظ الجدول (كود $code). يختلف مسار الجدولة في بعض إصدارات WE."
+                    )
+                }.toString()
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("ok", false)
+                    put("message", "تعذّر إرسال الجدول للراوتر: ${e.message}")
                 }.toString()
             }
         }

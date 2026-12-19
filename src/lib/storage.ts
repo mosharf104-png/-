@@ -1,10 +1,15 @@
-import { AccessSchedule, RouterCredentials } from '../types/router';
+import { AccessSchedule, MacFilterState, RouterCredentials } from '../types/router';
 import { INITIAL_PREVIEW_SCHEDULES } from '../data/huaweiDn8245v';
 
 const CREDS_KEY = 'we_dn8245v_credentials_v1';
 const ALIASES_KEY = 'we_dn8245v_aliases_v1';
 const SCHEDULES_KEY = 'we_dn8245v_schedules_v1';
 const BLOCKED_KEY = 'we_dn8245v_blocked_macs_v1';
+const ALLOWED_KEY = 'we_dn8245v_allowed_macs_v1';
+const FILTER_MODE_KEY = 'we_dn8245v_filter_mode_v1';
+const KNOWN_MACS_KEY = 'we_dn8245v_known_macs_v1';
+const GITHUB_REPO_KEY = 'we_dn8245v_github_repo_v1';
+const SELF_MAC_KEY = 'we_dn8245v_self_mac_v1';
 
 export const DEFAULT_CREDENTIALS: RouterCredentials = {
   host: '192.168.1.1',
@@ -81,4 +86,55 @@ export function loadBlockedMacs(): string[] | null {
 
 export function saveBlockedMacs(macs: string[]): void {
   safeWrite(BLOCKED_KEY, macs);
+}
+
+export function loadKnownMacs(): string[] {
+  return safeRead<string[]>(KNOWN_MACS_KEY, []);
+}
+
+export function saveKnownMacs(macs: string[]): void {
+  safeWrite(KNOWN_MACS_KEY, Array.from(new Set(macs.map((m) => m.toUpperCase()))));
+}
+
+export function loadGithubRepo(): string {
+  return safeRead<string>(GITHUB_REPO_KEY, '');
+}
+
+export function saveGithubRepo(repo: string): void {
+  safeWrite(GITHUB_REPO_KEY, repo.trim());
+}
+
+export function loadMacFilterState(): MacFilterState {
+  const mode = safeRead<string>(FILTER_MODE_KEY, 'blacklist');
+  if (mode === 'off') return 'off';
+  return mode === 'whitelist' ? 'whitelist' : 'blacklist';
+}
+
+export function saveMacFilterState(mode: MacFilterState): void {
+  safeWrite(FILTER_MODE_KEY, mode);
+}
+
+export function loadAllowedMacs(): string[] {
+  return safeRead<string[]>(ALLOWED_KEY, []);
+}
+
+export function saveAllowedMacs(macs: string[]): void {
+  safeWrite(ALLOWED_KEY, Array.from(new Set(macs.map((m) => m.toUpperCase()))));
+}
+
+export function loadSelfMac(): string | null {
+  const saved = safeRead<string | null>(SELF_MAC_KEY, null);
+  return saved ? saved.toUpperCase().replace(/-/g, ':') : null;
+}
+
+export function saveSelfMac(mac: string | null): void {
+  if (!mac) {
+    try {
+      window.localStorage.removeItem(SELF_MAC_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    return;
+  }
+  safeWrite(SELF_MAC_KEY, mac.toUpperCase().replace(/-/g, ':'));
 }
